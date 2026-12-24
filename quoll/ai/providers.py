@@ -7,6 +7,7 @@ The model must support tool calls to control Quoll.
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -18,6 +19,10 @@ import httpx
 # Dollars per million tokens: new input, cached input, output. From DeepSeek's price list of
 # December 2026. These are the peak prices; outside peak hours it charges half.
 DEEPSEEK = {"deepseek-flash": (0.30, 0.006, 1.20), "deepseek-v4-pro": (1.32, 0.044, 3.96)}
+
+# Muken (https://muken.ai) serves abliterated open-weight models in the OpenAI format.
+MUKEN_BASE_URL = "https://api.muken.ai/v1"
+MUKEN_DEFAULT_MODEL = "deepseek-v4-flash-abliterated"
 
 
 def _deepseek_peak(now: float) -> bool:
@@ -37,8 +42,17 @@ class ProviderConfig:
     prices: dict[str, list[float]] = field(default_factory=dict)
 
     @property
+    def is_muken(self) -> bool:
+        return urlsplit(self.base_url).hostname == "api.muken.ai"
+
+    @property
     def api_key(self) -> str:
-        return self.keys.get(self.base_url.rstrip("/"), "")
+        key = self.keys.get(self.base_url.rstrip("/"), "")
+        if key:
+            return key
+        if self.is_muken:
+            return os.environ.get("MUKEN_API_KEY", "").strip()
+        return ""
 
     @api_key.setter
     def api_key(self, value: str):
@@ -81,7 +95,7 @@ class ProviderConfig:
         return {"base_url": self.base_url, "model": self.model, "temperature": self.temperature,
                 "max_tokens": self.max_tokens, "api_key_set": bool(self.api_key),
                 "own_price": self.own_price, "list_price": self.list_price,
-                "reports_cost": self.reports_cost}
+                "reports_cost": self.reports_cost, "muken": self.is_muken}
 
 
 class ProviderError(Exception):

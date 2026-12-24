@@ -12,6 +12,7 @@ import time
 from urllib.parse import urlsplit
 
 from ..guard import JOB, GuardError, MASK, apply_overrides, clean_glob, flow_for_ai, is_destructive, redact_text
+from .. import chains
 from ..interceptor import MatchReplaceRule
 from ..models import Request
 from . import plain
@@ -56,6 +57,31 @@ READ_TOOLS = [
                                      "start": {"type": "integer", "description": "character to start the bodies at"}}, ["id"]),
     _tool("annotate_flow", "Save a note or tags on a flow, e.g. a finding with its evidence.",
           {"id": INT, "note": STR, "tags": {"type": "array", "items": STR}}, ["id"]),
+    _tool("report_finding", "File a finding in the Findings page, with severity, numbered reproduction steps, impact "
+          "and evidence refs (captured flow ids like 'flow:12', chain artifacts like 'artifact:3', or 'transcript').",
+          {"title": STR, "severity": {"type": "string", "enum": ["low", "medium", "high", "critical"]},
+           "target": STR, "category": STR, "summary": STR, "reproduction_steps": STR, "impact": STR,
+           "evidence_refs": {"type": "array", "items": STR}},
+          ["title", "severity", "target", "reproduction_steps", "impact"]),
+]
+
+CHAIN_TOOLS = [
+    _tool("chain_get_code", "Read an in-scope contract's bytecode, size and keccak hash (eth_getCode).",
+          {"chain_id": STR, "address": STR}, ["chain_id", "address"]),
+    _tool("chain_get_source", "Fetch verified source and ABI for an in-scope contract (Sourcify, then Etherscan).",
+          {"chain_id": STR, "address": STR}, ["chain_id", "address"]),
+    _tool("chain_list_abi", "List the functions and events in an in-scope contract's ABI.", 
+          {"chain_id": STR, "address": STR}, ["chain_id", "address"]),
+    _tool("chain_call", "Call a read-only view function on an in-scope contract (eth_call). Give the function name "
+          "from its ABI or a full signature such as balanceOf(address), and the arguments.",
+          {"chain_id": STR, "address": STR, "function": STR,
+           "args": {"type": "array", "items": {}}, "from": STR}, ["chain_id", "address", "function"]),
+    _tool("chain_get_storage", "Read one storage slot of an in-scope contract (eth_getStorageAt).",
+          {"chain_id": STR, "address": STR, "slot": STR}, ["chain_id", "address", "slot"]),
+    _tool("chain_get_balance", "Read native balance and nonce of an in-scope chain address.",
+          {"chain_id": STR, "address": STR}, ["chain_id", "address"]),
+    _tool("solana_get_account", "Fetch a Solana account's owner, lamports and data (getAccountInfo). The account "
+          "must be an in-scope chain target.", {"chain_id": STR, "address": STR}, ["address"]),
 ]
 CONTROL_TOOLS = [
     _tool("send_request", "Send a new request to an in-scope address.", {
@@ -97,9 +123,9 @@ GOAL_TOOLS = [
 ]
 
 TOOLSETS = {
-    "explore": BROWSER_TOOLS + READ_TOOLS,
-    "operate": READ_TOOLS + CONTROL_TOOLS + BROWSER_TOOLS + OPERATE_TOOLS,
-    "goal": GOAL_TOOLS + BROWSER_TOOLS + READ_TOOLS + CONTROL_TOOLS,
+    "explore": BROWSER_TOOLS + READ_TOOLS + CHAIN_TOOLS,
+    "operate": READ_TOOLS + CONTROL_TOOLS + BROWSER_TOOLS + OPERATE_TOOLS + CHAIN_TOOLS,
+    "goal": GOAL_TOOLS + BROWSER_TOOLS + READ_TOOLS + CONTROL_TOOLS + CHAIN_TOOLS,
 }
 
 
@@ -117,7 +143,7 @@ class Dispatcher:
     async def call(self, mode: str, name: str, args: dict) -> dict:
         if name not in {t["function"]["name"] for t in TOOLSETS[mode]}:
             return {"error": f"there is no tool called {name}"}
-        if not self.e.interceptor.scope:
+        if not self.e.interceptor.scope and not self.e.chains:
             return {"error": "no scope is set. Ask the user to add their target in Quoll first."}
         try:
             if name not in ON_PAGE:
@@ -336,6 +362,187 @@ class Dispatcher:
                 await self.e.confirm("destructive", f"Forward {trial.method} {trial.url}")
             msg.__dict__.update(trial.__dict__)
         return {"done": self.e.interceptor.decide(flow.id, "drop" if a["action"] == "drop" else "forward")}
+
+    # --- findings ----------------------------------------------------------
+    def _valid_evidence(self, refs) -> list[str]:
+        out = []
+        for raw in refs or []:
+            s = str(raw).strip()
+            if not s:
+                continue
+            if s.isdigit():
+                fid = int(s)
+                flow = self.e.history.get(fid)
+                if not flow or not flow.request or not self.e.interceptor.ai_allowed(flow.request.host):
+                    raise GuardError(f"evidence flow {fid} doesn't exist in the captured traffic. Use a real flow id.")
+                out.append(f"flow:{fid}")
+            elif s.startswith("flow:"):
+                try:
+                    fid = int(s.split(":", 1)[1])
+                except ValueError as exc:
+                    raise GuardError(f"bad flow reference: {s}") from exc
+                flow = self.e.history.get(fid)
+                if not flow or not flow.request or not self.e.interceptor.ai_allowed(flow.request.host):
+                    raise GuardError(f"evidence flow {fid} doesn't exist in the captured traffic. Use a real flow id.")
+                out.append(f"flow:{fid}")
+            elif s.startswith(("artifact:", "chain:")):
+                try:
+                    aid = int(s.split(":", 1)[1])
+                except ValueError as exc:
+                    raise GuardError(f"bad artifact reference: {s}") from exc
+                if not self.e.findings.get_artifact(aid):
+                    raise GuardError(f"evidence artifact {aid} doesn't exist in this session.")
+                out.append(f"artifact:{aid}")
+            elif s in ("transcript",) or s.startswith("transcript:"):
+                mode = JOB.get() or ("operate" if self.e.logs.get("operate") else "explore")
+                if not self.e.logs.get(mode):
+                    raise GuardError("there is no run transcript to reference yet")
+                out.append(s)
+            else:
+                raise GuardError("evidence_refs must be captured flow ids ('flow:12'), chain artifacts "
+                                 "('artifact:3') or 'transcript'; files and made-up references aren't allowed")
+        return list(dict.fromkeys(out))
+
+    async def _t_report_finding(self, a):
+        if not str(a.get("title") or "").strip():
+            raise GuardError("a finding needs a title")
+        if not str(a.get("reproduction_steps") or "").strip():
+            raise GuardError("write the numbered reproduction steps")
+        refs = self._valid_evidence(a.get("evidence_refs") or [])
+        finding = self.e.findings.create({
+            "title": str(a["title"])[:300], "severity": a.get("severity") or "medium",
+            "target": str(a.get("target") or "")[:500], "category": str(a.get("category") or "")[:120],
+            "status": "open", "summary": str(a.get("summary") or "")[:4000],
+            "reproduction_steps": str(a.get("reproduction_steps") or "")[:12000],
+            "impact": str(a.get("impact") or "")[:4000], "evidence_refs": refs})
+        await self.e.emit("findings", {"finding": finding})
+        return {"saved": True, "finding": finding}
+
+    # --- chain targets -----------------------------------------------------
+    def _chain_target(self, a) -> dict:
+        if not str(a.get("chain_id") or "").strip():
+            raise GuardError("chain_id is required")
+        address = str(a.get("address") or "").strip()
+        return self.e.chain_target(str(a["chain_id"]), address)
+
+    def _require_evm(self, t: dict):
+        if t.get("kind") == "solana":
+            raise GuardError("this tool is for EVM chains; use solana_get_account for Solana")
+
+    async def _t_chain_get_code(self, a):
+        t = self._chain_target(a)
+        self._require_evm(t)
+        info = await chains.get_code(t["rpc_url"], t["address"])
+        art = self.e.findings.add_artifact("eth_getCode", t["chain_id"], t["address"],
+                                           {"method": "eth_getCode", "params": [t["address"], "latest"]},
+                                           info, summary=f"eth_getCode {info['size']} bytes")
+        await self.e.emit("artifact", {"artifact": art})
+        return {"chain_id": t["chain_id"], "address": t["address"], "is_contract": info["is_contract"],
+                "size": info["size"], "hash": info["hash"], "bytecode_prefix": info["bytecode"][:514],
+                "artifact_id": art["id"], "artifact_ref": f"artifact:{art['id']}"}
+
+    async def _t_chain_get_source(self, a):
+        t = self._chain_target(a)
+        self._require_evm(t)
+        src = await chains.fetch_source(t["chain_id"], t["address"])
+        listing = chains.abi_functions_events(src.get("abi") or [])
+        art = self.e.findings.add_artifact(
+            "source", t["chain_id"], t["address"],
+            {"explorer": src.get("explorer"), "address": t["address"]},
+            {"verified": src["verified"], "explorer": src.get("explorer"), "contract_name": src.get("contract_name"),
+             "abi": src.get("abi") or [], "source": (src.get("source") or "")[:200_000],
+             "functions": listing["functions"], "events": listing["events"], "compiler": src.get("compiler")},
+            summary=f"source {'verified via ' + str(src.get('explorer')) if src.get('verified') else 'not verified'}")
+        await self.e.emit("artifact", {"artifact": art})
+        return {"chain_id": t["chain_id"], "address": t["address"], "verified": src["verified"],
+                "explorer": src.get("explorer"), "contract_name": src.get("contract_name"),
+                "compiler": src.get("compiler"), "function_count": len(listing["functions"]),
+                "functions": [f["signature"] for f in listing["functions"]][:80],
+                "events": [e["signature"] for e in listing["events"]][:40],
+                "artifact_id": art["id"], "artifact_ref": f"artifact:{art['id']}"}
+
+    async def _t_chain_list_abi(self, a):
+        t = self._chain_target(a)
+        self._require_evm(t)
+        src = await chains.fetch_source(t["chain_id"], t["address"])
+        listing = chains.abi_functions_events(src.get("abi") or [])
+        return {"chain_id": t["chain_id"], "address": t["address"], "verified": src["verified"],
+                "explorer": src.get("explorer"), "functions": listing["functions"], "events": listing["events"]}
+
+    async def _t_chain_call(self, a):
+        t = self._chain_target(a)
+        self._require_evm(t)
+        src = await chains.fetch_source(t["chain_id"], t["address"])
+        abi = src.get("abi") or []
+        wanted = str(a.get("function") or "").strip()
+        if not wanted:
+            raise GuardError("function is required")
+        spec = chains.find_function(abi, wanted)
+        if "(" in wanted:
+            sig = wanted
+            outputs = [o["type"] for o in (spec or {}).get("outputs", [])]
+        elif spec:
+            sig = spec["signature"]
+            outputs = [o["type"] for o in spec.get("outputs", [])]
+        else:
+            raise GuardError(f"function {wanted} isn't in the ABI. Pass a full signature like balanceOf(address).")
+        data = chains.encode_call(sig, list(a.get("args") or []))
+        call_obj = {"to": t["address"], "data": data}
+        if a.get("from"):
+            call_obj["from"] = str(a["from"])
+        raw = await chains.rpc_call(t["rpc_url"], "eth_call", [call_obj, "latest"])
+        decoded = chains.decode_outputs(outputs, raw) if outputs else []
+        art = self.e.findings.add_artifact(
+            "eth_call", t["chain_id"], t["address"],
+            {"function": sig, "args": list(a.get("args") or []), "to": t["address"], "data": data, "from": a.get("from")},
+            {"raw": raw, "decoded": decoded, "output_types": outputs},
+            summary=f"eth_call {sig}")
+        await self.e.emit("artifact", {"artifact": art})
+        return {"chain_id": t["chain_id"], "address": t["address"], "function": sig, "args": list(a.get("args") or []),
+                "raw": raw, "decoded": decoded, "artifact_id": art["id"], "artifact_ref": f"artifact:{art['id']}"}
+
+    async def _t_chain_get_storage(self, a):
+        t = self._chain_target(a)
+        self._require_evm(t)
+        raw_slot = str(a.get("slot") or "").strip()
+        if not raw_slot:
+            raise GuardError("slot is required")
+        slot = raw_slot if raw_slot.startswith("0x") else hex(int(raw_slot))
+        value = await chains.rpc_call(t["rpc_url"], "eth_getStorageAt", [t["address"], slot, "latest"])
+        art = self.e.findings.add_artifact(
+            "eth_getStorageAt", t["chain_id"], t["address"],
+            {"slot": slot, "address": t["address"]},
+            {"value": value}, summary=f"storage slot {slot} = {str(value)[:42]}")
+        await self.e.emit("artifact", {"artifact": art})
+        return {"chain_id": t["chain_id"], "address": t["address"], "slot": slot, "value": value,
+                "artifact_id": art["id"], "artifact_ref": f"artifact:{art['id']}"}
+
+    async def _t_chain_get_balance(self, a):
+        t = self._chain_target(a)
+        self._require_evm(t)
+        wei = await chains.rpc_call(t["rpc_url"], "eth_getBalance", [t["address"], "latest"])
+        nonce = await chains.rpc_call(t["rpc_url"], "eth_getTransactionCount", [t["address"], "latest"])
+        bal = int(wei or "0x0", 16)
+        nonce_n = int(nonce or "0x0", 16)
+        art = self.e.findings.add_artifact(
+            "account", t["chain_id"], t["address"],
+            {"method": ["eth_getBalance", "eth_getTransactionCount"], "address": t["address"]},
+            {"wei": str(bal), "eth": bal / 1e18, "nonce": nonce_n},
+            summary=f"balance {bal / 1e18:.6f}, nonce {nonce_n}")
+        await self.e.emit("artifact", {"artifact": art})
+        return {"chain_id": t["chain_id"], "address": t["address"], "wei": str(bal), "eth": bal / 1e18,
+                "nonce": nonce_n, "artifact_id": art["id"], "artifact_ref": f"artifact:{art['id']}"}
+
+    async def _t_solana_get_account(self, a):
+        chain_id = str(a.get("chain_id") or "solana")
+        t = self.e.chain_target(chain_id, str(a.get("address") or ""))
+        info = await chains.solana_account(t["rpc_url"], t["address"])
+        art = self.e.findings.add_artifact(
+            "solana_account", t["chain_id"], t["address"],
+            {"method": "getAccountInfo", "address": t["address"]}, info,
+            summary=f"Solana account owner {info.get('owner') or 'missing'}")
+        await self.e.emit("artifact", {"artifact": art})
+        return {**info, "chain_id": t["chain_id"], "artifact_id": art["id"], "artifact_ref": f"artifact:{art['id']}"}
 
     async def _t_add_rule(self, a):
         try:

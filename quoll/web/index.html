@@ -23,6 +23,8 @@
     <button class="nav" data-view="browse">Auto-browse</button>
     <button class="nav" data-view="traffic">Traffic <span class="count" id="nFlows"></span></button>
     <button class="nav" data-view="held">Held <span class="count hot" id="nHeld"></span></button>
+    <button class="nav" data-view="findings">Findings <span class="count" id="nFindings"></span></button>
+    <button class="nav" data-view="contracts">Contracts</button>
     <button class="nav" data-view="replay">Replay</button>
     <button class="nav" data-view="ask">Ask AI</button>
     <button class="nav" data-view="setup">Setup</button>
@@ -88,6 +90,49 @@
       </section>
 
       <section id="v-held" class="view" hidden><div id="held" class="heldlist"></div></section>
+
+      <section id="v-findings" class="view findingsview" hidden>
+        <div class="bar wrap">
+          <label class="inline">Severity <select id="fSev"><option value="">All</option><option value="critical">Critical</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option></select></label>
+          <label class="inline">Status <select id="fStat"><option value="">All</option><option value="open">Open</option><option value="confirmed">Confirmed</option><option value="reported">Reported</option><option value="fixed">Fixed</option><option value="false-positive">False positive</option></select></label>
+          <label class="inline">Sort <select id="fSort"><option value="updated">Newest updated</option><option value="severity">Severity (high first)</option><option value="created">Newest created</option><option value="title">Title</option><option value="status">Status</option></select></label>
+          <span class="grow"></span>
+          <button class="quiet" id="findNew">New finding</button>
+          <button class="quiet" id="findExportAll">Export all Markdown</button>
+          <button class="quiet" id="findExportAllJson">Export all JSON</button>
+        </div>
+        <div class="split">
+          <div class="table" id="findTableWrap">
+            <table class="findings"><thead><tr><th>Severity</th><th>Target</th><th>Title</th><th>Status</th><th>Updated</th></tr></thead><tbody id="findRows"></tbody></table>
+            <div class="blank" id="noFindings"></div>
+          </div>
+          <div class="detail" id="findDetail"></div>
+        </div>
+      </section>
+
+      <section id="v-contracts" class="view" hidden>
+        <div class="split even">
+          <div class="stack pad contractsleft">
+            <h2>Contract targets</h2>
+            <p>Add an address and chain to scope. The AI can only call addresses listed here, and only through the RPC you set.</p>
+            <form id="chainForm" class="stack">
+              <div class="line"><label>Chain ID<input id="cId" placeholder="57073" autocomplete="off" required></label>
+                <label class="grow">RPC URL<input id="cRpc" class="mono" placeholder="https://rpc-gel.inkonchain.com" autocomplete="off" required></label></div>
+              <label>Contract address<input id="cAddr" class="mono" placeholder="0x…" autocomplete="off" spellcheck="false" required></label>
+              <div class="line"><label class="grow">Label <small>(optional)</small><input id="cLabel" placeholder="e.g. L2 standard bridge"></label>
+                <button class="main" style="align-self:end">Add to scope</button></div>
+            </form>
+            <ul id="chainList" class="rules"></ul>
+            <div class="line wrap"><label class="grow">Inspect address<input id="iAddr" class="mono" placeholder="0x… (defaults to the first target)" spellcheck="false"></label>
+              <button type="button" class="main" id="inspectBtn" style="align-self:end">Inspect</button></div>
+            <div id="inspectOut"></div>
+            <h2>Chain-call artifacts</h2>
+            <p>Every chain call is stored with its parameters and response. Reference one as evidence in a finding.</p>
+            <div id="artifactList" class="artifactlist"></div>
+          </div>
+          <div class="detail" id="artifactDetail"></div>
+        </div>
+      </section>
 
       <section id="v-replay" class="view" hidden>
         <form class="bar" id="replayForm"><select id="rMethod"></select><input id="rUrl" class="mono" placeholder="https://app.example.com/api/items/1" spellcheck="false" required><button class="main">Send</button></form>

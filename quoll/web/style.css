@@ -187,3 +187,41 @@ td:first-child{border-radius:7px 0 0 7px}td:last-child{border-radius:0 7px 7px 0
 .toast{position:absolute;right:20px;bottom:20px;max-width:420px;background:var(--fur2);border:1px solid var(--ember);border-radius:10px;padding:12px 16px;z-index:6}
 @media(max-width:1000px){.browse{grid-template-columns:minmax(0,1fr) 320px}.setup{grid-template-columns:1fr}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+/* findings and contracts */
+.findingsview .table{padding-bottom:16px}
+table.findings th:nth-child(1){width:92px}table.findings th:nth-child(2){width:22%}table.findings th:nth-child(4){width:104px}table.findings th:nth-child(5){width:128px}
+.sev{display:inline-block;padding:2px 9px;border-radius:20px;font-size:12.5px;font-weight:700;letter-spacing:.02em;text-transform:uppercase}
+.sev-critical{background:#7d1f35;color:#ffd6df}.sev-high{background:#6d2a12;color:#ffd2b8}.sev-medium{background:#5b4a14;color:#ffe6a6}.sev-low{background:#20423a;color:#b9ebd7}
+.stat-chip{display:inline-block;padding:1px 8px;border-radius:12px;border:1px solid var(--line);font-size:12.5px}
+.fdetail h2{margin:2px 0 6px;font-size:22px}
+.fmeta{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px;color:var(--dim);font-size:14px}
+.fsection{margin:18px 0}
+.fsection h3{font-size:14px;text-transform:uppercase;letter-spacing:.04em;color:var(--dim);margin:0 0 8px}
+.steps{counter-reset:step;list-style:none;margin:0 0 0 2px;padding:0}
+.steps li{counter-increment:step;position:relative;padding:4px 0 7px 34px;line-height:1.55;overflow-wrap:anywhere}
+.steps li::before{content:counter(step);position:absolute;left:0;top:3px;width:22px;height:22px;border-radius:50%;background:var(--fur2);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;color:var(--spot)}
+.evidence-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+.evidence-list li{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ftext{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6;color:var(--spot)}
+.factions{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 22px}
+.fedit{display:flex;flex-direction:column;gap:10px;margin-bottom:18px}
+.fedit .line label{flex:1;min-width:0}
+.fedit textarea{min-height:96px}
+.contractsleft{overflow:auto;max-height:100%}
+.contractsleft h2:not(:first-child){margin-top:26px}
+.chain-item{display:flex;gap:10px;align-items:center;width:100%;background:var(--fur2);border:1px solid var(--line);border-radius:10px;padding:9px 12px}
+.chain-item code{color:var(--spot)}
+.chain-item .meta{color:var(--dim);font-size:12.5px}
+.inspect-card{background:var(--fur2);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-top:12px;overflow-wrap:anywhere}
+.inspect-card h3{font-size:15px;margin:0 0 8px}
+.fnlist{max-height:220px;overflow:auto;margin:8px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:3px}
+.fnlist li{font-size:12.5px;font-family:JBMono,monospace;color:var(--dim)}
+.fnlist li b{color:var(--spot);font-weight:500}
+.artifactlist{display:flex;flex-direction:column;gap:6px}
+.artifact-item{display:flex;gap:8px;align-items:center;width:100%;text-align:left;background:var(--fur2);border:1px solid transparent;border-radius:8px;padding:7px 10px;color:var(--spot);font-weight:400;overflow-wrap:anywhere}
+.artifact-item:hover{border-color:var(--line)}
+.artifact-item .kind{font-family:JBMono,monospace;font-size:12px;color:var(--sky)}
+.artifact-item[aria-selected=true]{border-color:var(--nose)}
+.artdetail pre{max-height:none}
+.pill{background:var(--fur2);border-radius:20px;padding:2px 9px;font-size:12.5px;color:var(--dim)}

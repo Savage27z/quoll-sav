@@ -18,6 +18,7 @@ from .ai.providers import ProviderConfig
 from .ai.tools import Dispatcher
 from .browser import BrowserSession
 from .certs import CertStore
+from .findings import FindingsStore
 from .guard import AWAY, JOB, Approvals, GuardError, clean_glob, is_local, redact_text
 from .history import History
 from .interceptor import Interceptor
@@ -85,6 +86,8 @@ class Engine:
         self.approvals = Approvals(self.emit)
         self.provider = ProviderConfig()
         self.settings = dict(DEFAULTS)
+        self.chains: list[dict] = []      # in-scope chain targets: chain_id, rpc_url, address, label
+        self.findings = FindingsStore(self.dir / "findings.db")
         self.dispatcher = Dispatcher(self)
 
         self.jobs: dict[str, Job] = {}     # by panel: "explore" (Auto-browse) and "operate" (Ask AI)
@@ -135,6 +138,7 @@ class Engine:
         await self.save_session()
         self._save_spent()
         self.store.close()
+        self.findings.close()
 
     # --- saved traffic and runs --------------------------------------------
     def _open_session(self):
@@ -248,13 +252,14 @@ class Engine:
         self.provider.keys.update(data.get("keys", {}))
         self.provider.prices.update(data.get("prices", {}))
         self.interceptor.scope = data.get("scope", [])
+        self.chains = [c for c in data.get("chains", []) if isinstance(c, dict) and c.get("chain_id") and c.get("address")]
 
     def save(self):
         p = self.provider
         data = {"settings": self.settings, "scope": self.interceptor.scope,
                 "provider": {"base_url": p.base_url, "model": p.model,
                              "temperature": p.temperature, "max_tokens": p.max_tokens},
-                "prices": p.prices,
+                "prices": p.prices, "chains": self.chains,
                 "keys": p.keys if self.settings["remember_key"] else {}}
         tmp = self._file.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -277,6 +282,7 @@ class Engine:
             "run": self.run_state(), "spent": self.spent,
             "approvals": self.approvals.pending(),
             "away": {"on": self.approvals.away, "hosts": self.away_hosts, "used": self.interceptor.guests},
+            "chains": self.chains,
         }
 
     # --- rules the AI layer relies on --------------------------------------
@@ -363,6 +369,69 @@ class Engine:
         self.interceptor.scope = list(dict.fromkeys(clean_glob(g) for g in globs if g.strip()))
         self._not_in_scope.clear()      # the user is changing their mind
         self.save()
+
+    # --- chain targets: only the user adds them, like hosts in scope --------
+    @staticmethod
+    def _is_solana_chain(chain_id: str) -> bool:
+        return str(chain_id).lower().startswith("solana")
+
+    def add_chain(self, chain_id: str | int, rpc_url: str, address: str, label: str = "") -> list[dict]:
+        import re
+        chain_id = str(chain_id).strip()
+        rpc_url = str(rpc_url).strip()
+        address = str(address).strip()
+        if not chain_id:
+            raise GuardError("a chain target needs a chain id")
+        if not rpc_url.startswith(("http://", "https://")):
+            raise GuardError("the RPC URL must start with http:// or https://")
+        sol = self._is_solana_chain(chain_id)
+        if sol:
+            from .chains import is_solana_address
+            if not is_solana_address(address):
+                raise GuardError("that doesn't look like a Solana address")
+        else:
+            if not re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
+                raise GuardError("that doesn't look like an EVM contract address (0x + 40 hex characters)")
+        entry = {"chain_id": chain_id, "rpc_url": rpc_url, "address": address,
+                 "label": str(label or "")[:120], "kind": "solana" if sol else "evm"}
+        key = (chain_id, address.lower())
+        self.chains = [c for c in self.chains if (str(c["chain_id"]), str(c["address"]).lower()) != key]
+        self.chains.append(entry)
+        self.save()
+        return self.chains
+
+    def remove_chain(self, chain_id: str, address: str) -> list[dict]:
+        key = (str(chain_id), str(address).lower())
+        self.chains = [c for c in self.chains if (str(c["chain_id"]), str(c["address"]).lower()) != key]
+        self.save()
+        return self.chains
+
+    def describe_evidence(self, ref: str) -> str:
+        s = str(ref)
+        try:
+            if s.startswith("flow:"):
+                fid = int(s.split(":", 1)[1])
+                f = self.history.get(fid)
+                if f and f.request:
+                    return f"Flow #{fid} — {f.request.method} {f.request.url} ({f.response.status_code if f.response else f.state})"
+                return f"Flow #{fid} (no longer in captured traffic)"
+            if s.startswith(("artifact:", "chain:")):
+                aid = int(s.split(":", 1)[1])
+                a = self.findings.get_artifact(aid)
+                if a:
+                    return f"Chain artifact #{aid} — {a['kind']} {a['summary']} (chain {a['chain_id']}, {a['address']})"
+                return f"Chain artifact #{aid} (missing)"
+        except (ValueError, IndexError):
+            pass
+        return s
+
+    def chain_target(self, chain_id: str | int, address: str) -> dict:
+        key = (str(chain_id).strip(), str(address).strip().lower())
+        for c in self.chains:
+            if (str(c["chain_id"]), str(c["address"]).lower()) == key:
+                return c
+        raise GuardError(f"chain target {address} on chain {chain_id} is not in scope. "
+                         "Ask the user to add it in the Contracts panel first.")
 
     # --- AI runs: one per panel, always stoppable --------------------------
     @property

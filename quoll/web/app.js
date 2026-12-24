@@ -42,6 +42,8 @@ function show(v) {
   document.querySelectorAll(".nav").forEach(b => b.dataset.view === v ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current"));
   if (v === "traffic") drawRows();
   if (v === "held") loadHeld();
+  if (v === "findings") loadFindings().catch(e => toast(e.message));
+  if (v === "contracts") loadContracts().catch(e => toast(e.message));
   for (const box of [$("logExplore"), $("logOperate")]) box.scrollTop = box.scrollHeight;   // a hidden log can't keep up
 }
 document.querySelectorAll(".nav").forEach(b => b.onclick = () => show(b.dataset.view));
@@ -460,7 +462,7 @@ $("awayYes").onclick = guard(async () => { applyStatus(await api("away", {on: tr
 $("awayBox").addEventListener("keydown", e => { if (e.key === "Escape") { $("awayBox").hidden = true; $("away").focus(); } });
 
 // ---------- setup ----------
-const PRESETS = [["DeepSeek", "https://api.deepseek.com", "deepseek-flash"], ["OpenAI", "https://api.openai.com/v1", ""], ["Claude", "https://api.anthropic.com/v1", ""],
+const PRESETS = [["Muken", "https://api.muken.ai/v1", "deepseek-v4-flash-abliterated"], ["DeepSeek", "https://api.deepseek.com", "deepseek-flash"], ["OpenAI", "https://api.openai.com/v1", ""], ["Claude", "https://api.anthropic.com/v1", ""],
   ["Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", ""], ["OpenRouter", "https://openrouter.ai/api/v1", ""], ["Groq", "https://api.groq.com/openai/v1", ""],
   ["MartLLM", "https://api.martllm.com/v1", "deepseek/deepseek-v4.1-flash"],
   ["Ollama", "http://localhost:11434/v1", ""], ["LM Studio", "http://localhost:1234/v1", ""]];
@@ -482,7 +484,11 @@ function readPrice() {
   if (v.some(x => !x)) throw new Error("Fill in all three prices, or none.");
   return v.map(Number);
 }
-const keyHint = () => $("pKey").placeholder = S.provider.api_key_set && S.provider.base_url === $("pUrl").value ? "Saved. Type to replace it" : "Paste your key";
+const keyHint = () => {
+  const u = $("pUrl").value.trim();
+  $("pKey").placeholder = S.provider.api_key_set && S.provider.base_url === u ? "Saved. Type to replace it"
+    : u.includes("api.muken.ai") ? "Paste your key (or leave empty to use MUKEN_API_KEY)" : "Paste your key";
+};
 $("pUrl").oninput = () => { keyHint(); presets(); fillPrice(); };
 $("pModel").oninput = fillPrice;
 async function saveProvider() {
@@ -499,6 +505,183 @@ $("budget").onchange = guard(async e => applyStatus(await api("settings", {budge
 $("scopeForm").onsubmit = guard(async () => { applyStatus(await api("scope", {globs: [...S.scope, $("scopeIn").value]})); $("scopeIn").value = ""; });
 $("ruleForm").onsubmit = guard(async () => { applyStatus(await api("rules", {part: $("ruPart").value, pattern: $("ruPat").value, replacement: $("ruRep").value, host_glob: $("ruHost").value.trim() || "*"})); $("ruPat").value = $("ruRep").value = ""; });
 
+
+// ---------- findings ----------
+const SEVS = ["low", "medium", "high", "critical"], FSTATUSES = ["open", "confirmed", "reported", "fixed", "false-positive"];
+let findings = [], artifacts = [], selectedFinding = null, selectedArtifact = null, chainTargets = [];
+const sevChip = s => h("span", {class: "sev sev-" + s}, s);
+const fmtWhen = t => { if (!t) return ""; const d = new Date(t); return isNaN(d) ? t : d.toLocaleString(undefined, {day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"}); };
+const parseSteps = text => {
+  const lines = (text || "").split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+  if (!lines.length) return [];
+  const numbered = lines.every(l => /^\d+[.)]\s+/.test(l));
+  return numbered ? lines.map(l => l.replace(/^\d+[.)]\s+/, "")) : lines.map(l => l.replace(/^[-*•]\s*/, ""));
+};
+async function downloadApi(path, name) {
+  const r = await fetch("/api/" + path, {headers: {"X-Quoll-Token": TOKEN}});
+  if (!r.ok) throw new Error("Export failed");
+  const blob = await r.blob(), a = h("a", {href: URL.createObjectURL(blob), download: name});
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+async function loadFindings() {
+  const q = new URLSearchParams();
+  if ($("fSev").value) q.set("severity", $("fSev").value);
+  if ($("fStat").value) q.set("status", $("fStat").value);
+  q.set("sort", $("fSort").value);
+  const [ls, ar] = await Promise.all([api("findings?" + q.toString()), api("artifacts?limit=500")]);
+  findings = ls.findings; artifacts = ar.artifacts;
+  if (selectedFinding && !findings.some(f => f.id === selectedFinding)) selectedFinding = null;
+  drawFindings();
+  if (selectedFinding) renderFinding(findings.find(f => f.id === selectedFinding));
+  else if (!findEditId && $("findDetail").querySelector(".fdetail")) fill($("findDetail"));
+}
+function drawFindings() {
+  fill($("findRows"), findings.map(f => h("tr", {"aria-selected": f.id === selectedFinding,
+    onclick: () => { selectedFinding = f.id; findEditId = null; drawFindings(); renderFinding(f); }},
+    h("td", {}, sevChip(f.severity)), h("td", {title: f.target}, f.target || "—"), h("td", {title: f.title}, f.title),
+    h("td", {}, h("span", {class: "stat-chip"}, f.status)), h("td", {}, fmtWhen(f.updated_at)))));
+  $("noFindings").hidden = findings.length > 0;
+  if (!findings.length) fill($("noFindings"), h("h2", {}, "No findings yet"), h("p", {}, "File one from the AI with report_finding, or click New finding."));
+  $("nFindings").textContent = findings.length || "";
+}
+function evidenceLabel(ref) {
+  if (ref.startsWith("flow:")) return "Captured flow #" + ref.slice(5);
+  if (ref.startsWith("artifact:") || ref.startsWith("chain:")) {
+    const id = ref.split(":")[1], a = artifacts.find(x => x.id === Number(id));
+    return a ? `Chain artifact #${a.id} — ${a.kind} ${a.summary}` : `Chain artifact #${id}`;
+  }
+  if (ref.startsWith("transcript")) return "Run transcript";
+  return ref;
+}
+function openEvidence(ref) {
+  if (ref.startsWith("flow:")) { show("traffic"); open_(Number(ref.slice(5))); }
+  else if (ref.startsWith("artifact:") || ref.startsWith("chain:")) { show("contracts"); loadContracts().then(() => showArtifact(Number(ref.split(":")[1]))).catch(e => toast(e.message)); }
+}
+function renderFinding(f) {
+  if (!f) return fill($("findDetail"));
+  const steps = parseSteps(f.reproduction_steps), ev = f.evidence_refs || [];
+  const sel = h("select", {class: "small"}, FSTATUSES.map(s => h("option", {value: s, selected: s === f.status}, s)));
+  sel.onchange = guard(async () => { await api("findings/" + f.id, {status: sel.value}, "PATCH"); await loadFindings(); });
+  fill($("findDetail"), h("div", {class: "fdetail"},
+    h("div", {class: "fmeta"}, sevChip(f.severity), f.target ? h("span", {}, f.target) : null, f.category ? h("span", {class: "pill"}, f.category) : null, h("span", {}, "Updated " + fmtWhen(f.updated_at))),
+    h("h2", {}, f.title),
+    h("div", {class: "factions"},
+      h("button", {class: "main", onclick: guard(() => downloadApi(`findings/${f.id}/export?format=markdown`, `finding-${f.id}.md`))}, "Export Markdown"),
+      h("button", {class: "quiet", onclick: guard(() => downloadApi(`findings/${f.id}/export?format=json`, `finding-${f.id}.json`))}, "Export JSON"),
+      h("label", {class: "inline"}, "Status", sel),
+      h("button", {class: "quiet", onclick: () => openFindingForm(f)}, "Edit"),
+      h("button", {class: "quiet", onclick: guard(async () => { if (!confirm("Delete this finding?")) return; await api("findings/" + f.id, undefined, "DELETE"); selectedFinding = null; fill($("findDetail")); await loadFindings(); })}, "Delete")),
+    f.summary ? h("div", {class: "fsection"}, h("h3", {}, "Summary"), h("div", {class: "ftext"}, f.summary)) : null,
+    h("div", {class: "fsection"}, h("h3", {}, "Reproduction steps"), steps.length ? h("ol", {class: "steps"}, steps.map(x => h("li", {}, inline(x)))) : h("p", {}, "No steps recorded.")),
+    h("div", {class: "fsection"}, h("h3", {}, "Impact"), h("div", {class: "ftext"}, f.impact || "Not written yet.")),
+    h("div", {class: "fsection"}, h("h3", {}, "Evidence"),
+      ev.length ? h("ul", {class: "evidence-list"}, ev.map(r => h("li", {}, h("span", {}, evidenceLabel(r)), h("button", {class: "quiet small", onclick: () => openEvidence(r)}, "Open")))) : h("p", {}, "No evidence attached."))));
+  $("findDetail").scrollTop = 0;
+}
+let findEditId = null;
+function openFindingForm(f) {
+  const d = f || {title: "", severity: "medium", target: "", category: "", status: "open", summary: "", reproduction_steps: "", impact: "", evidence_refs: []};
+  findEditId = f ? f.id : "new";
+  const title = h("input", {value: d.title, placeholder: "Short, specific title", required: true});
+  const sev = h("select", {}, SEVS.map(x => h("option", {value: x, selected: x === d.severity}, x)));
+  const status = h("select", {}, FSTATUSES.map(x => h("option", {value: x, selected: x === d.status}, x)));
+  const target = h("input", {value: d.target, placeholder: "https://app.example.com or chain:address"});
+  const category = h("input", {value: d.category, placeholder: "idor, auth, access-control…"});
+  const summary = h("textarea", {value: d.summary, placeholder: "What is wrong, in one or two paragraphs"});
+  const steps = h("textarea", {value: d.reproduction_steps, placeholder: "1. Sign in as your own user\n2. Request /api/orders/1234\n3. Notice another user's order is returned"});
+  const impact = h("textarea", {value: d.impact, placeholder: "Who is affected and what they lose"});
+  const evid = h("input", {value: (d.evidence_refs || []).join(", "), placeholder: "flow:12, artifact:3"});
+  const form = h("form", {class: "fedit"},
+    h("label", {}, "Title", title),
+    h("div", {class: "line"}, h("label", {}, "Severity", sev), h("label", {}, "Status", status), h("label", {class: "grow"}, "Target", target), h("label", {}, "Category", category)),
+    h("label", {}, "Summary", summary),
+    h("label", {}, "Reproduction steps (numbered markdown)", steps),
+    h("label", {}, "Impact", impact),
+    h("label", {}, "Evidence references", evid),
+    h("div", {class: "line"}, h("button", {class: "main"}, f ? "Save changes" : "File finding"), h("button", {type: "button", class: "quiet", onclick: () => { findEditId = null; if (f) renderFinding(f); else fill($("findDetail")); }}, "Cancel")));
+  form.onsubmit = guard(async () => {
+    const body = {title: title.value.trim(), severity: sev.value, status: status.value, target: target.value.trim(), category: category.value.trim(),
+      summary: summary.value.trim(), reproduction_steps: steps.value.trim(), impact: impact.value.trim(),
+      evidence_refs: evid.value.split(/[,\n]+/).map(x => x.trim()).filter(Boolean)};
+    if (!body.title) throw new Error("Add a title first.");
+    const saved = f ? await api("findings/" + f.id, body, "PATCH") : await api("findings", body);
+    findEditId = null; selectedFinding = saved.id; await loadFindings(); renderFinding(saved);
+  });
+  fill($("findDetail"), h("div", {class: "fdetail"}, h("h2", {}, f ? "Edit finding" : "New finding"), form));
+  $("findDetail").scrollTop = 0; title.focus();
+}
+$("findNew").onclick = () => { selectedFinding = null; drawFindings(); openFindingForm(null); };
+["fSev", "fStat", "fSort"].forEach(id => $(id).onchange = guard(() => loadFindings()));
+$("findExportAll").onclick = guard(() => downloadApi("findings/export?format=markdown", "quoll-findings.md"));
+$("findExportAllJson").onclick = guard(() => downloadApi("findings/export?format=json", "quoll-findings.json"));
+
+// ---------- contracts ----------
+async function loadContracts() {
+  const [ch, ar, fs] = await Promise.all([api("chains"), api("artifacts?limit=500"), api("findings")]);
+  chainTargets = ch.chains; artifacts = ar.artifacts; findings = fs.findings;
+  $("nFindings").textContent = findings.length || "";
+  if (selectedFinding) { const f = findings.find(x => x.id === selectedFinding); if (f) renderFinding(f); }
+  drawChains(); drawArtifacts();
+  if (selectedArtifact) { const a = await api("artifacts/" + selectedArtifact).catch(() => null); if (a) renderArtifact(a); }
+}
+function drawChains() {
+  fill($("chainList"), chainTargets.map(c => h("li", {class: "chain-item"},
+    h("div", {class: "grow"}, h("div", {}, c.label ? h("b", {}, c.label + " ") : null, h("code", {}, c.address)),
+      h("div", {class: "meta"}, `chain ${c.chain_id} · ${c.kind || "evm"} · ${c.rpc_url}`)),
+    h("button", {type: "button", class: "quiet small", onclick: guard(async () => { const r = await api(`chains/${encodeURIComponent(c.chain_id)}/${encodeURIComponent(c.address)}`, undefined, "DELETE"); chainTargets = r.chains; drawChains(); })}, "Remove"),
+    h("button", {type: "button", class: "quiet small", onclick: () => { $("iAddr").value = c.address; inspectContract(); }}, "Inspect"))));
+}
+function drawArtifacts() {
+  fill($("artifactList"), artifacts.length ? artifacts.map(a => h("button", {type: "button", class: "artifact-item", "aria-selected": a.id === selectedArtifact,
+    onclick: () => showArtifact(a.id)}, h("span", {class: "kind"}, a.kind), h("span", {}, a.summary || a.address || ("#" + a.id)), h("span", {class: "grow"}), h("span", {class: "meta"}, "#" + a.id))) : h("p", {}, "No chain calls yet."));
+}
+async function showArtifact(id) {
+  const a = await api("artifacts/" + id).catch(() => null);
+  if (!a) return toast("That artifact no longer exists.");
+  selectedArtifact = id; drawArtifacts(); renderArtifact(a);
+}
+function renderArtifact(a) {
+  const linked = findings.filter(f => (f.evidence_refs || []).includes("artifact:" + a.id));
+  fill($("artifactDetail"), h("div", {class: "artdetail"},
+    h("h3", {}, `${a.kind} #${a.id}`),
+    h("p", {class: "note"}, `${a.summary || ""} · chain ${a.chain_id} · ${a.address}`),
+    h("div", {class: "fsection"}, h("h3", {}, "Evidence reference"), h("p", {}, h("code", {}, `artifact:${a.id}`), " — use this in a finding's evidence_refs.")),
+    h("h3", {}, "Parameters"), h("pre", {class: "mono"}, JSON.stringify(a.params, null, 2)),
+    h("h3", {}, "Response"), h("pre", {class: "mono"}, JSON.stringify(a.result, null, 2)),
+    h("div", {class: "fsection"}, h("h3", {}, "Findings using this artifact"),
+      linked.length ? h("ul", {class: "evidence-list"}, linked.map(f => h("li", {}, h("button", {type: "button", class: "quiet small", onclick: () => { show("findings"); selectedFinding = f.id; loadFindings().then(() => renderFinding(f)); }}, f.title)))) : h("p", {}, "None yet."))));
+  $("artifactDetail").scrollTop = 0;
+}
+let inspecting = false;
+async function inspectContract() {
+  if (inspecting) return;
+  const addr = $("iAddr").value.trim() || (chainTargets[0] && chainTargets[0].address);
+  if (!addr) return toast("Add a contract target first.");
+  const t = chainTargets.find(c => c.address.toLowerCase() === addr.toLowerCase());
+  if (!t) return toast("That address isn't in scope. Add it to the contract targets first.");
+  inspecting = true; fill($("inspectOut"), h("p", {}, "Inspecting " + addr + "…"));
+  try {
+    const res = await api("contracts/inspect", {chain_id: t.chain_id, address: t.address});
+    const c = res.code, sr = res.source;
+    fill($("inspectOut"), h("div", {class: "inspect-card"},
+      h("h3", {}, t.label || t.address),
+      h("p", {}, h("span", {class: c.is_contract ? "good" : "bad"}, c.is_contract ? "Contract" : "No bytecode"), ` · bytecode ${c.size} bytes · hash `, h("code", {}, (c.hash || "").slice(0, 18) + "…")),
+      h("p", {}, h("span", {class: sr.verified ? "good" : "warn"}, sr.verified ? `Source verified on ${sr.explorer}` : "Source not verified"), sr.contract_name ? ` · ${sr.contract_name}` : "", sr.compiler ? ` · ${sr.compiler}` : ""),
+      h("p", {class: "note"}, `Function list (${sr.function_count || 0})`),
+      sr.functions && sr.functions.length ? h("ul", {class: "fnlist"}, sr.functions.map(sig => h("li", {}, sig))) : h("p", {class: "note"}, "No ABI functions available."),
+      h("div", {class: "line wrap"}, h("button", {type: "button", class: "quiet small", onclick: () => showArtifact(c.artifact_id)}, `Open bytecode artifact #${c.artifact_id}`),
+        h("button", {type: "button", class: "quiet small", onclick: () => showArtifact(sr.artifact_id)}, `Open source artifact #${sr.artifact_id}`))));
+    await loadContracts();
+  } finally { inspecting = false; }
+}
+$("chainForm").onsubmit = guard(async () => {
+  const r = await api("chains", {chain_id: $("cId").value.trim(), rpc_url: $("cRpc").value.trim(), address: $("cAddr").value.trim(), label: $("cLabel").value.trim()});
+  chainTargets = r.chains; drawChains();
+  $("iAddr").value = $("cAddr").value.trim(); $("cAddr").value = ""; $("cLabel").value = "";
+  toast("Contract target added to scope.");
+});
+$("inspectBtn").onclick = guard(inspectContract);
+
 // ---------- live events ----------
 function connect() {
   const ws = new WebSocket(`ws://${location.host}/ws?token=${TOKEN}`);
@@ -513,6 +696,8 @@ function connect() {
     else if (event === "point") showPoint(data);
     else if (event === "ai") { logEvent(data); showDirect(data); if (data.type === "call" && data.mode === "explore") $("liveDot").className = "dot ai"; }
     else if (event === "approvals") { dock(data.pending); api("status").then(applyStatus).catch(() => {}); }
+    else if (event === "findings") { if (view === "findings" || view === "contracts") loadFindings().catch(() => {}); }
+    else if (event === "artifact") { if (view === "contracts") loadContracts().catch(() => {}); }
   };
   ws.onclose = () => setTimeout(connect, 1500);
 }
@@ -522,4 +707,5 @@ function connect() {
   for (const f of (await api("flows?limit=5000")).flows.reverse()) flows.set(f.id, f);
   const logs = await api("ai/log"); [...logs.explore, ...logs.operate].forEach(logEvent);
   await document.fonts.ready; touch(); connect();
+  loadFindings().catch(() => {});
 })().catch(e => toast(e.message));

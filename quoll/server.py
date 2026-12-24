@@ -97,6 +97,38 @@ class Navigate(BaseModel):
 class Answer(BaseModel):
     ok: bool
 
+class FindingCreate(BaseModel):
+    title: str
+    severity: Literal["low", "medium", "high", "critical"] = "medium"
+    target: str = ""
+    category: str = ""
+    status: Literal["open", "confirmed", "reported", "fixed", "false-positive"] = "open"
+    summary: str = ""
+    reproduction_steps: str = ""
+    impact: str = ""
+    evidence_refs: list[str] = []
+
+class FindingUpdate(BaseModel):
+    title: str | None = None
+    severity: Literal["low", "medium", "high", "critical"] | None = None
+    target: str | None = None
+    category: str | None = None
+    status: Literal["open", "confirmed", "reported", "fixed", "false-positive"] | None = None
+    summary: str | None = None
+    reproduction_steps: str | None = None
+    impact: str | None = None
+    evidence_refs: list[str] | None = None
+
+class ChainTarget(BaseModel):
+    chain_id: str
+    rpc_url: str
+    address: str
+    label: str = ""
+
+class ContractRef(BaseModel):
+    chain_id: str
+    address: str
+
 
 def create_app(engine: Engine, ui_host: str, ui_port: int) -> FastAPI:
     app = FastAPI(title="Quoll", docs_url=None, redoc_url=None, openapi_url=None)
@@ -263,6 +295,91 @@ def create_app(engine: Engine, ui_host: str, ui_port: int) -> FastAPI:
     @app.post("/api/approvals/{aid}")
     async def approve(aid: int, b: Answer):
         return {"done": engine.approvals.answer(aid, b.ok)}
+
+    # --- findings ---
+    @app.get("/api/findings")
+    async def list_findings(severity: str | None = None, status: str | None = None,
+                            target: str | None = None, sort: str = "updated"):
+        return {"findings": engine.findings.list(severity=severity, status=status, target=target, sort=sort)}
+
+    @app.get("/api/findings/export")
+    async def export_findings(format: str = "markdown", severity: str | None = None, status: str | None = None,
+                              target: str | None = None, sort: str = "updated"):
+        fmt = "json" if format == "json" else "markdown"
+        body = engine.findings.export_all(fmt, severity=severity, status=status, target=target, sort=sort,
+                                          describe_evidence=engine.describe_evidence)
+        media = "application/json" if fmt == "json" else "text/markdown; charset=utf-8"
+        return Response(body, media_type=media, headers={
+            "Content-Disposition": f'attachment; filename="quoll-findings.{ "json" if fmt == "json" else "md" }"'})
+
+    @app.post("/api/findings")
+    async def create_finding(b: FindingCreate):
+        f = engine.findings.create(b.model_dump())
+        await engine.emit("findings", {"finding": f})
+        return f
+
+    @app.get("/api/findings/{fid}")
+    async def get_finding(fid: int):
+        f = engine.findings.get(fid)
+        if not f:
+            return JSONResponse({"error": "finding not found"}, 404)
+        return f
+
+    @app.patch("/api/findings/{fid}")
+    @app.put("/api/findings/{fid}")
+    async def update_finding(fid: int, b: FindingUpdate):
+        f = engine.findings.update(fid, b.model_dump(exclude_unset=True, exclude_none=True))
+        if not f:
+            return JSONResponse({"error": "finding not found"}, 404)
+        await engine.emit("findings", {"finding": f})
+        return f
+
+    @app.delete("/api/findings/{fid}")
+    async def delete_finding(fid: int):
+        if not engine.findings.delete(fid):
+            return JSONResponse({"error": "finding not found"}, 404)
+        await engine.emit("findings", {"deleted": fid})
+        return {"deleted": fid}
+
+    @app.get("/api/findings/{fid}/export")
+    async def export_finding(fid: int, format: str = "markdown"):
+        fmt = "json" if format == "json" else "markdown"
+        body = engine.findings.export_finding(fid, fmt, describe_evidence=engine.describe_evidence)
+        if body is None:
+            return JSONResponse({"error": "finding not found"}, 404)
+        media = "application/json" if fmt == "json" else "text/markdown; charset=utf-8"
+        return Response(body, media_type=media, headers={
+            "Content-Disposition": f'attachment; filename="finding-{fid}.{ "json" if fmt == "json" else "md" }"'})
+
+    # --- chain targets and artifacts ---
+    @app.get("/api/chains")
+    async def list_chains():
+        return {"chains": engine.chains}
+
+    @app.post("/api/chains")
+    async def add_chain(b: ChainTarget):
+        return {"chains": engine.add_chain(b.chain_id, b.rpc_url, b.address, b.label)}
+
+    @app.delete("/api/chains/{chain_id}/{address}")
+    async def drop_chain(chain_id: str, address: str):
+        return {"chains": engine.remove_chain(chain_id, address)}
+
+    @app.post("/api/contracts/inspect")
+    async def inspect_contract(b: ContractRef):
+        code = await engine.dispatcher._t_chain_get_code({"chain_id": b.chain_id, "address": b.address})
+        source = await engine.dispatcher._t_chain_get_source({"chain_id": b.chain_id, "address": b.address})
+        return {"code": code, "source": source}
+
+    @app.get("/api/artifacts")
+    async def list_artifacts(limit: int = 200, kind: str | None = None):
+        return {"artifacts": engine.findings.list_artifacts(limit=min(limit, 1000), kind=kind)}
+
+    @app.get("/api/artifacts/{aid}")
+    async def get_artifact(aid: int):
+        a = engine.findings.get_artifact(aid)
+        if not a:
+            return JSONResponse({"error": "artifact not found"}, 404)
+        return a
 
     # --- browser ---
     @app.post("/api/browser/open")
