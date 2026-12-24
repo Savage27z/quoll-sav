@@ -67,6 +67,14 @@ class FindingsStore:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(SCHEMA)
         self._db.commit()
+        self.on_write = None      # called after any finding or artifact write (planner wakeup)
+
+    def _touched(self):
+        if self.on_write:
+            try:
+                self.on_write()
+            except Exception:
+                pass
 
     def close(self):
         with self._lock:
@@ -129,6 +137,7 @@ class FindingsStore:
             (clean["title"], clean["severity"], clean["target"], clean["category"], clean["status"],
              clean["summary"], clean["reproduction_steps"], clean["impact"],
              json.dumps(clean["evidence_refs"]), now, now))
+        self._touched()
         return self.get(cur.lastrowid)
 
     def get(self, fid: int) -> dict | None:
@@ -179,10 +188,13 @@ class FindingsStore:
             clean["evidence_refs"] = json.dumps(clean["evidence_refs"])
         cols = ", ".join(f"{k} = ?" for k in clean)
         self._run(f"UPDATE findings SET {cols} WHERE id = ?", (*clean.values(), int(fid)))
+        self._touched()
         return self.get(int(fid))
 
     def delete(self, fid: int) -> bool:
         cur = self._run("DELETE FROM findings WHERE id = ?", (int(fid),))
+        if cur.rowcount > 0:
+            self._touched()
         return cur.rowcount > 0
 
     # --- artifacts ---------------------------------------------------------
@@ -194,6 +206,7 @@ class FindingsStore:
             "VALUES (?,?,?,?,?,?,?)",
             (kind, str(chain_id), str(address), summary[:500], json.dumps(params or {}, ensure_ascii=False),
              json.dumps(result or {}, ensure_ascii=False), now))
+        self._touched()
         return self.get_artifact(cur.lastrowid)
 
     @staticmethod
@@ -219,6 +232,25 @@ class FindingsStore:
         with self._lock:
             rows = [self._artifact_row(r) for r in self._db.execute(sql, args)]
         return rows
+
+    def search_artifacts(self, query: str, limit: int = 20) -> list[dict]:
+        terms = [t for t in str(query or "").lower().split() if t][:8]
+        if not terms:
+            return []
+        with self._lock:
+            rows = [self._artifact_row(r) for r in self._db.execute(
+                "SELECT * FROM artifacts ORDER BY id DESC LIMIT 1000")]
+        out = []
+        for a in rows:
+            text = " ".join(str(a.get(k) or "") for k in ("kind", "summary", "params", "result"))
+            low = text.lower()
+            if all(term in low for term in terms):
+                at = low.find(terms[0])
+                start = max(0, at - 60)
+                out.append({**a, "snippet": ("…" if start else "") + text[start:start + 240]})
+                if len(out) >= int(limit):
+                    break
+        return out
 
     # --- export ------------------------------------------------------------
     def export_finding(self, fid: int, fmt: str = "markdown", describe_evidence=None) -> str | None:

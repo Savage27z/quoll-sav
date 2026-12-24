@@ -129,6 +129,21 @@ class ContractRef(BaseModel):
     chain_id: str
     address: str
 
+class TaskStart(BaseModel):
+    goal: str
+    workers: int = Field(2, ge=1, le=8)
+    max_intents: int = Field(12, ge=1, le=200)
+    max_frontier: int = Field(24, ge=1, le=400)
+    max_cost: float = Field(0, ge=0, le=1_000_000)
+    max_tokens: int = Field(0, ge=0, le=10_000_000)
+    max_seconds: float = Field(0, ge=0, le=86400)
+    max_planner_turns: int = Field(12, ge=1, le=100)
+    max_planner_noops: int = Field(3, ge=1, le=10)
+    lease_seconds: float = Field(60, ge=1, le=3600)
+    intent_max_steps: int = Field(12, ge=1, le=60)
+    intent_max_tokens: int = Field(60000, ge=100)
+    intent_max_seconds: float = Field(300, ge=1)
+
 
 def create_app(engine: Engine, ui_host: str, ui_port: int) -> FastAPI:
     app = FastAPI(title="Quoll", docs_url=None, redoc_url=None, openapi_url=None)
@@ -380,6 +395,42 @@ def create_app(engine: Engine, ui_host: str, ui_port: int) -> FastAPI:
         if not a:
             return JSONResponse({"error": "artifact not found"}, 404)
         return a
+
+    # --- planner + worker tasks ---
+    @app.get("/api/tasks")
+    async def list_tasks():
+        return {"tasks": engine.orchestrator.list_tasks(), "active": engine.orchestrator.public_state()}
+
+    @app.post("/api/tasks")
+    async def start_task(b: TaskStart):
+        return await engine.orchestrator.start_task(**b.model_dump())
+
+    @app.get("/api/tasks/{task_id}")
+    async def get_task(task_id: str):
+        detail = engine.orchestrator.task_detail(task_id)
+        if not detail:
+            return JSONResponse({"error": "task not found"}, 404)
+        return detail
+
+    @app.post("/api/tasks/{task_id}/stop")
+    async def stop_task(task_id: str):
+        detail = await engine.orchestrator.stop_task(task_id)
+        if not detail:
+            return JSONResponse({"error": "task not found"}, 404)
+        return detail
+
+    @app.get("/api/intents")
+    async def list_intents(task_id: str | None = None, status: str | None = None):
+        return {"intents": engine.orchestrator.store.list_intents(task_id=task_id, status=status)}
+
+    @app.get("/api/intents/{intent_id}")
+    async def get_intent(intent_id: int):
+        intent = engine.orchestrator.store.get_intent(intent_id)
+        if not intent:
+            return JSONResponse({"error": "intent not found"}, 404)
+        return {"intent": intent,
+                "events": engine.orchestrator.store.list_events(intent_id=intent_id, limit=200),
+                "traces": engine.orchestrator.store.traces_for_intent(intent_id, limit=200)}
 
     # --- browser ---
     @app.post("/api/browser/open")

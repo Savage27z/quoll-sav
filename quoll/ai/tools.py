@@ -83,6 +83,17 @@ CHAIN_TOOLS = [
     _tool("solana_get_account", "Fetch a Solana account's owner, lamports and data (getAccountInfo). The account "
           "must be an in-scope chain target.", {"chain_id": STR, "address": STR}, ["address"]),
 ]
+WORKER_TOOLS = [
+    _tool("write_artifact", "Save an observation, response body or note as a stored artifact other workers and "
+          "findings can reference as artifact:<id>.", {
+              "kind": STR, "summary": STR,
+              "params": {"type": "object", "description": "what was done"},
+              "result": {"type": "object", "description": "what was observed"}}, ["kind", "summary"]),
+    _tool("search_worker_traces", "Keyword search across every worker's stored steps and artifacts, so a discovery "
+          "one worker made is reusable.", {"query": STR, "limit": INT}, ["query"]),
+    _tool("get_worker_trace", "Read one stored worker trace entry by trace_id, or every step of an intent by intent_id.",
+          {"trace_id": INT, "intent_id": INT}),
+]
 CONTROL_TOOLS = [
     _tool("send_request", "Send a new request to an in-scope address.", {
         "method": STR, "url": STR, "headers": {"type": "object"}, "body": STR}, ["method", "url"]),
@@ -127,6 +138,15 @@ TOOLSETS = {
     "operate": READ_TOOLS + CONTROL_TOOLS + BROWSER_TOOLS + OPERATE_TOOLS + CHAIN_TOOLS,
     "goal": GOAL_TOOLS + BROWSER_TOOLS + READ_TOOLS + CONTROL_TOOLS + CHAIN_TOOLS,
 }
+
+WORKER_CONTROL = [t for t in CONTROL_TOOLS if t["function"]["name"] in ("send_request", "resend_flow")]
+WORKER_BROWSER_EXTRA = [t for t in BROWSER_TOOLS if t["function"]["name"] != "ask_user_to_log_in"]
+WORKER_HTTP_TOOLS = READ_TOOLS + WORKER_CONTROL + CHAIN_TOOLS + WORKER_TOOLS
+WORKER_BROWSER_TOOLS = WORKER_HTTP_TOOLS + WORKER_BROWSER_EXTRA
+WORKER_HTTP_NAMES = [t["function"]["name"] for t in WORKER_HTTP_TOOLS]
+WORKER_BROWSER_NAMES = [t["function"]["name"] for t in WORKER_BROWSER_TOOLS]
+TOOLSETS["worker"] = WORKER_HTTP_TOOLS
+TOOLSETS["worker_browser"] = WORKER_BROWSER_TOOLS
 
 
 ON_PAGE = {t["function"]["name"] for t in BROWSER_TOOLS}
@@ -417,6 +437,29 @@ class Dispatcher:
             "impact": str(a.get("impact") or "")[:4000], "evidence_refs": refs})
         await self.e.emit("findings", {"finding": finding})
         return {"saved": True, "finding": finding}
+
+    # --- worker shared memory and artifacts --------------------------------
+    async def _t_write_artifact(self, a):
+        kind = str(a.get("kind") or "note").strip()[:60] or "note"
+        summary = str(a.get("summary") or "")[:500]
+        params = a.get("params") if isinstance(a.get("params"), dict) else {}
+        result = a.get("result") if isinstance(a.get("result"), dict) else {}
+        art = self.e.findings.add_artifact(kind, "", "", params, result, summary)
+        await self.e.emit("artifact", {"artifact": art})
+        return {"saved": True, "artifact_id": art["id"], "artifact_ref": f"artifact:{art['id']}"}
+
+    async def _t_search_worker_traces(self, a):
+        query = str(a.get("query") or "").strip()
+        if not query:
+            raise GuardError("query is required")
+        return {"results": self.e.orchestrator.search_worker_traces(query, int(a.get("limit") or 10))}
+
+    async def _t_get_worker_trace(self, a):
+        tid, iid = a.get("trace_id"), a.get("intent_id")
+        if tid in (None, "") and iid in (None, ""):
+            raise GuardError("give trace_id or intent_id")
+        return self.e.orchestrator.get_worker_trace(
+            int(tid) if tid not in (None, "") else None, int(iid) if iid not in (None, "") else None)
 
     # --- chain targets -----------------------------------------------------
     def _chain_target(self, a) -> dict:

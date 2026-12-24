@@ -25,3 +25,37 @@ Phase 1 adds the Muken uncensored provider, a durable Findings workbench, and re
 ## Notes
 - No API keys are stored in the repo. Keys come from env (`MUKEN_API_KEY`, optional `ETHERSCAN_API_KEY`) or `~/.quoll-proxy/config.json` when "Remember the key" is on.
 - Existing tests and their meaning are unchanged.
+
+# Changes in this fork (Phase 2)
+
+Phase 2 turns Quoll into an ARTEX-shaped planner + worker engine on top of the Phase 1 stores. Existing guardrails (host scope prompts, delete/pay prompts, masking and the "Don't ask me" switch) are unchanged.
+
+## Intent store and queue
+- `quoll/intents.py` (new): SQLite store (`intents.db`, WAL) with `tasks`, `intents`, append-only `intent_events` and `worker_traces` tables.
+- Intents carry title, objective, targets, tool allowlist, parent intent, created_by, max steps/tokens/seconds, tries, lease owner + expiry, result summary, evidence refs and per-intent steps/tokens/cost.
+- `claim_next(worker_id)` is atomic (`BEGIN IMMEDIATE`) across threads/processes, lease-based, and fair (fewer tries first, then creation order). Expired leases are reaped and requeued up to 3 tries, then failed.
+- `reap_expired`, `renew_lease`, `record_spend`, `finish_intent`, event log, and keyword trace search over worker steps.
+
+## Planner loop
+- `quoll/orchestrator.py` (new): one planner per task using the configured provider (Muken by default) and OpenAI-style tool calls (`create_intent`, `list_intents`, `list_findings`, `list_artifacts`, `search_worker_traces`, `finish_planning`).
+- Event-driven: findings and artifact writes wake the planner through a findings-store write hook; worker completions also wake it.
+- Capped: max intents per task, max frontier, max planner turns, and consecutive no-op turns (default 3) after which the planner stops instead of spinning. Every intent target is checked against host scope or chain targets at dispatch; out-of-scope intents are refused and logged.
+
+## Worker pool, budgets and shared memory
+- Worker pool (default 2, hard max 8). Concurrency model: one browser-capable worker (`w1`) plus N-1 HTTP-only workers, because Quoll drives one browser session/page for the UI; the gate keeps two workers from fighting over that tab while HTTP workers run concurrently.
+- Workers claim intents with leases, run the standard tool-call loop against intent-scoped tools (`send_request`, `resend_flow` subset, read tools, chain reads, `report_finding`, `write_artifact`, `search_worker_traces`, `get_worker_trace`, browser tools for `w1`), and write back to the shared findings/evidence store. Worker executions go through the existing scope/approval/masking dispatcher.
+- Budgets: per-intent step/token/time budget, per-task cost/token/time/intents/frontier budget, spend recorded per intent and per task; hitting a budget stops the task (status `budget`) and open intents; the stale-lease reaper runs both inside `claim_next` and on a background timer.
+- New tools: `write_artifact`, `search_worker_traces`, `get_worker_trace`. Trace search covers stored steps and artifacts so work by one worker is reusable by others.
+- `quoll/ai/tools.py`: worker toolsets (`worker`, `worker_browser`) and handlers. `quoll/findings.py`: write hook and artifact search. `quoll/engine.py`: orchestrator lifecycle, status `task`, worker log channel.
+
+## UI and API
+- `quoll/web/*`: Runs tab with task form (goal, workers, max intents/frontier, cost/token/time budgets), task card with budget bars and Stop, worker pool chips, frontier and finished intents with cost/steps, intent detail with events, and evidence/finding links that jump to the existing flows/artifacts/findings views.
+- `quoll/server.py`: `GET/POST /api/tasks`, `GET /api/tasks/{id}`, `POST /api/tasks/{id}/stop`, `GET /api/intents`, `GET /api/intents/{id}`.
+
+## Tests and smoke
+- `tests/test_orchestrator.py`: atomic claim under threads, lease expiry/reclaim and max tries, fair queue, budget stop, per-intent step budget, planner no-op cap, scope refusal at dispatch, worker trace search, and a full local fake-model end-to-end run (planner dispatch -> worker claim -> finding -> planner re-plan), plus API, guard and UI-hook checks.
+- `tests/smoke_phase2.py`: headless Quoll over HTTP on 127.0.0.1 with a local fake model and target, then a headless Chromium check of the Runs panel.
+- `tests/smoke_muken_planner.py`: small live Muken smoke, skipped unless `MUKEN_API_KEY` is set.
+
+## Notes
+- No API keys are stored in the repo. Existing tests and their meaning are unchanged.

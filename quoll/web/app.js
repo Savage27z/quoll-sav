@@ -44,6 +44,7 @@ function show(v) {
   if (v === "held") loadHeld();
   if (v === "findings") loadFindings().catch(e => toast(e.message));
   if (v === "contracts") loadContracts().catch(e => toast(e.message));
+  if (v === "runs") loadRuns().catch(e => toast(e.message));
   for (const box of [$("logExplore"), $("logOperate")]) box.scrollTop = box.scrollHeight;   // a hidden log can't keep up
 }
 document.querySelectorAll(".nav").forEach(b => b.onclick = () => show(b.dataset.view));
@@ -70,6 +71,7 @@ function applyStatus(s) {
     h("code", {}, r.pattern), " becomes ", h("code", {}, r.replacement || "(nothing)"), ` on ${r.host_glob === "*" ? "all hosts" : r.host_glob}`, r.by_ai ? " (added by the AI)" : ""),
     h("button", {class: "x", "aria-label": "Remove rule", onclick: guard(async () => applyStatus(await api("rules/" + r.id, undefined, "DELETE")))}, "×"))));
   if (first) { $("pUrl").value = s.provider.base_url; $("pModel").value = s.provider.model; fillPrice(); }
+  if ($("nRuns")) $("nRuns").textContent = s.task && s.task.status === "running" ? "●" : "";
   keyHint(); presets(); applyBrowser(s.browser); applyRun(s.run); dock(s.approvals);
 }
 function applyBrowser(b) {
@@ -682,6 +684,137 @@ $("chainForm").onsubmit = guard(async () => {
 });
 $("inspectBtn").onclick = guard(inspectContract);
 
+
+// ---------- runs: planner + worker intents ----------
+let tasks = [], taskDetail = null, selectedIntent = null, selectedTaskId = null, taskTimer = null;
+const INTENT_STATES = ["pending", "claimed", "running", "done", "failed", "blocked"];
+const TASK_OK = ["open", "confirmed"];
+function scheduleRunRefresh() {
+  clearTimeout(taskTimer);
+  taskTimer = setTimeout(() => { if (view === "runs") loadRuns().catch(() => {}); }, 1500);
+}
+async function loadRuns(pickId) {
+  const ls = await api("tasks");
+  tasks = ls.tasks || [];
+  const want = pickId || selectedTaskId || (ls.active && ls.active.task_id) || (tasks[0] && tasks[0].id);
+  if (!want) { taskDetail = null; drawTask(); return; }
+  selectedTaskId = want;
+  taskDetail = await api("tasks/" + encodeURIComponent(want));
+  drawTask();
+  if (taskDetail.task.status === "running") scheduleRunRefresh();
+  if (selectedIntent) renderIntent(selectedIntent).catch(() => {});
+}
+function budgetRow(label, used, max, unit, moneyMode) {
+  const fmt = n => moneyMode ? "$" + (+n || 0).toFixed(4) : short(Math.round(+n || 0));
+  const pct = max > 0 ? Math.min(100, Math.round((+used || 0) / max * 100)) : 0;
+  return h("div", {class: "budgetrow"}, h("span", {class: "bl"}, label),
+    h("div", {class: "budgetbar"}, h("i", {style: `width:${pct}%`})),
+    h("span", {class: "bv"}, max > 0 ? `${fmt(used)} / ${fmt(max)}${unit || ""}` : `${fmt(used)}${unit || ""}`));
+}
+function drawTask() {
+  const d = taskDetail, t = d && d.task;
+  const running = t && t.status === "running";
+  $("taskForm").hidden = !!running;
+  $("taskCard").hidden = !t;
+  $("workerList").hidden = !d;
+  if (!t) { fill($("workerList")); fill($("intentList")); fill($("intentDetail")); return; }
+  $("taskTitle").textContent = running ? `Task ${t.id} — running` : `Task ${t.id} — ${t.status}`;
+  $("taskStop").hidden = !running;
+  $("taskNew").hidden = !!running;
+  $("taskGoal").textContent = "Goal: " + t.goal;
+  $("taskMeta").textContent = [
+    `planner: ${t.planner_status} (${t.planner_turns} turns, ${t.planner_noops} no-op)`,
+    `${t.workers} worker${t.workers === 1 ? "" : "s"}`,
+    `${spread(t.elapsed_seconds || 0)}`,
+    t.stop_reason ? `reason: ${t.stop_reason}` : ""
+  ].filter(Boolean).join(" · ");
+  fill($("taskBudgets"),
+    budgetRow("Cost", t.cost_used, t.max_cost, "", true),
+    budgetRow("Tokens", t.tokens_used, t.max_tokens, "", false),
+    budgetRow("Steps", t.steps_used, 0, "", false),
+    budgetRow("Intents", d.intents.length, t.max_intents, "", false));
+  fill($("workerList"), (d.workers || []).map(w => h("span", {class: "worker-chip"},
+    `${w.id} (${w.kind})`, w.busy ? ` → intent #${w.busy}` : " idle")));
+  if (!(d.workers || []).length) fill($("workerList"), h("span", {class: "note"}, "No worker pool running for this task."));
+  drawIntents(d);
+}
+const spread = s => s < 60 ? s + " s" : `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`;
+function intentRow(i) {
+  const ev = (i.evidence_refs || []);
+  return h("div", {class: "intent-row", "aria-selected": i.id === selectedIntent,
+    onclick: () => { selectedIntent = i.id; drawIntents(taskDetail); renderIntent(i.id).catch(e => toast(e.message)); }},
+    h("div", {class: "iline"}, h("b", {}, "#" + i.id), h("span", {class: "stat-chip st-" + i.status}, i.status),
+      i.worker_id ? h("span", {class: "pill"}, i.worker_id) : null, h("span", {class: "grow"}, i.title),
+      h("span", {class: "meta"}, `$${(+i.cost_used || 0).toFixed(4)} · ${i.steps_used || 0} step${i.steps_used === 1 ? "" : "s"}`)),
+    i.objective ? h("div", {class: "iobj"}, i.objective) : null,
+    ev.length ? h("div", {class: "iev"}, ev.map(r => h("button", {class: "quiet small", type: "button",
+      onclick: e => { e.stopPropagation(); openEvidence(r); }}, evidenceLabel(r)))) : null);
+}
+function drawIntents(d) {
+  if (!d) return;
+  const intro = d.frontier || [];
+  const closed = d.intents.filter(i => !["pending", "claimed", "running"].includes(i.status));
+  const parts = [];
+  parts.push(h("h3", {}, `Frontier (${intro.length})`));
+  parts.push(intro.length ? h("div", {class: "intent-list"}, intro.map(intentRow))
+    : h("p", {class: "note"}, "Nothing waiting. The planner decides the next intent, or stops when the goal is covered."));
+  parts.push(h("h3", {}, `Finished intents (${closed.length})`));
+  parts.push(closed.length ? h("div", {class: "intent-list"}, closed.map(intentRow))
+    : h("p", {class: "note"}, "No finished intents yet."));
+  fill($("intentList"), parts);
+  $("nRuns").textContent = d.task.status === "running" ? "●" : "";
+}
+async function renderIntent(id) {
+  const d = await api("intents/" + id);
+  const i = d.intent, evs = d.events || [], tr = d.traces || [];
+  const ev = i.evidence_refs || [];
+  const findingsMade = evs.filter(e => e.event === "finding" && e.detail && e.detail.finding_id);
+  fill($("intentDetail"), h("div", {class: "fdetail"},
+    h("div", {class: "fmeta"}, h("span", {class: "stat-chip st-" + i.status}, i.status),
+      h("span", {}, "Intent #" + i.id), i.worker_id ? h("span", {class: "pill"}, i.worker_id) : null),
+    h("h2", {}, i.title),
+    h("div", {class: "fsection"}, h("h3", {}, "Objective"), h("div", {class: "ftext"}, i.objective || "—")),
+    h("div", {class: "fsection"}, h("h3", {}, "Targets"), h("ul", {class: "evidence-list"},
+      (i.targets || []).map(t => h("li", {}, h("code", {}, t))))),
+    h("div", {class: "fsection"}, h("h3", {}, "Budget spent"),
+      budgetRow("Steps", i.steps_used, i.max_steps, "", false),
+      budgetRow("Tokens", i.tokens_used, i.max_tokens, "", false),
+      budgetRow("Cost", i.cost_used, 0, "", true)),
+    i.tool_allowlist && i.tool_allowlist.length ? h("p", {class: "note"}, "Tools: " + i.tool_allowlist.join(", ")) : null,
+    i.result_summary ? h("div", {class: "fsection"}, h("h3", {}, "Result"), h("div", {class: "ftext"}, i.result_summary)) : null,
+    h("div", {class: "fsection"}, h("h3", {}, "Evidence produced"),
+      ev.length ? h("ul", {class: "evidence-list"}, ev.map(r => h("li", {},
+        h("span", {}, evidenceLabel(r)), h("button", {class: "quiet small", onclick: () => openEvidence(r)}, "Open"))))
+        : h("p", {}, "No evidence links recorded.")),
+    findingsMade.length ? h("div", {class: "fsection"}, h("h3", {}, "Findings filed"),
+      h("ul", {class: "evidence-list"}, findingsMade.map(e => h("li", {},
+        h("button", {type: "button", class: "quiet small", onclick: () => { show("findings"); selectedFinding = e.detail.finding_id;
+          loadFindings().then(() => { const f = findings.find(x => x.id === e.detail.finding_id); if (f) renderFinding(f); }); }},
+          e.detail.title || ("Finding #" + e.detail.finding_id)))))) : null,
+    h("div", {class: "fsection"}, h("h3", {}, `Events (${evs.length})`),
+      h("ul", {class: "event-list"}, evs.slice(-40).map(e => h("li", {},
+        h("span", {class: "kind"}, e.event), e.worker_id ? " " + e.worker_id : "", " ",
+        h("span", {class: "meta"}, fmtWhen(e.created_at))))))) );
+  $("intentDetail").scrollTop = 0;
+}
+$("taskForm").onsubmit = guard(async () => {
+  $("tNote").textContent = "Starting…";
+  const body = {goal: $("tGoal").value.trim(), workers: +$("tWorkers").value || 2,
+    max_intents: +$("tMaxIntents").value || 12, max_frontier: +$("tMaxFrontier").value || 24};
+  if (+$("tMaxCost").value > 0) body.max_cost = +$("tMaxCost").value;
+  if (+$("tMaxTokens").value > 0) body.max_tokens = +$("tMaxTokens").value;
+  if (+$("tMaxSeconds").value > 0) body.max_seconds = +$("tMaxSeconds").value;
+  const d = await api("tasks", body);
+  selectedTaskId = d.task.id; taskDetail = d; selectedIntent = null; $("tNote").textContent = "";
+  drawTask(); scheduleRunRefresh();
+});
+$("taskStop").onclick = guard(async () => {
+  if (!selectedTaskId) return;
+  taskDetail = await api(`tasks/${encodeURIComponent(selectedTaskId)}/stop`, {});
+  drawTask();
+});
+$("taskNew").onclick = () => { selectedTaskId = null; taskDetail = null; selectedIntent = null; fill($("intentDetail")); drawTask(); $("tGoal").focus(); };
+
 // ---------- live events ----------
 function connect() {
   const ws = new WebSocket(`ws://${location.host}/ws?token=${TOKEN}`);
@@ -698,6 +831,11 @@ function connect() {
     else if (event === "approvals") { dock(data.pending); api("status").then(applyStatus).catch(() => {}); }
     else if (event === "findings") { if (view === "findings" || view === "contracts") loadFindings().catch(() => {}); }
     else if (event === "artifact") { if (view === "contracts") loadContracts().catch(() => {}); }
+    else if (event === "task") {
+      if (S) S.task = {active: data.task && data.task.status === "running", task_id: data.task && data.task.id, status: data.task && data.task.status};
+      if ($("nRuns")) $("nRuns").textContent = data.task && data.task.status === "running" ? "●" : "";
+      if (view === "runs" && (!selectedTaskId || selectedTaskId === (data.task && data.task.id))) loadRuns(data.task && data.task.id).catch(() => {});
+    }
   };
   ws.onclose = () => setTimeout(connect, 1500);
 }

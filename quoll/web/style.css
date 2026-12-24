@@ -225,3 +225,23 @@ table.findings th:nth-child(1){width:92px}table.findings th:nth-child(2){width:2
 .artifact-item[aria-selected=true]{border-color:var(--nose)}
 .artdetail pre{max-height:none}
 .pill{background:var(--fur2);border-radius:20px;padding:2px 9px;font-size:12.5px;color:var(--dim)}
+
+/* runs / planner + worker intents */
+.budgets { display: grid; gap: 6px; margin-top: 8px; }
+.budgetrow { display: grid; grid-template-columns: 64px 1fr 150px; align-items: center; gap: 8px; font-size: 12px; }
+.budgetbar { height: 7px; border-radius: 6px; background: var(--line, #e7dedb); overflow: hidden; }
+.budgetbar i { display: block; height: 100%; background: var(--nose, #c0605a); border-radius: 6px; }
+.budgetrow .bv { text-align: right; opacity: .75; font-variant-numeric: tabular-nums; }
+.workerlist { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
+.worker-chip { border: 1px solid var(--line, #e7dedb); border-radius: 999px; padding: 3px 10px; font-size: 12px; }
+.intent-list { display: grid; gap: 8px; }
+.intent-row { border: 1px solid var(--line, #e7dedb); border-radius: 10px; padding: 9px 11px; cursor: pointer; }
+.intent-row[aria-selected="true"] { outline: 2px solid var(--nose, #c0605a); }
+.intent-row .iline { display: flex; gap: 8px; align-items: center; }
+.intent-row .iobj { font-size: 12px; opacity: .8; margin: 4px 0 0 2px; }
+.intent-row .iev { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.intent-row .meta, .event-list .meta { font-size: 12px; opacity: .65; }
+.event-list { list-style: none; padding: 0; display: grid; gap: 3px; font-size: 12px; }
+.stat-chip.st-pending, .stat-chip.st-claimed, .stat-chip.st-running { background: #f4e2c8; color: #6b4a12; }
+.stat-chip.st-done { background: #d9f0e0; color: #1d5a33; }
+.stat-chip.st-failed, .stat-chip.st-blocked { background: #f6d6d3; color: #7a2822; }

@@ -23,6 +23,7 @@ from .guard import AWAY, JOB, Approvals, GuardError, clean_glob, is_local, redac
 from .history import History
 from .interceptor import Interceptor
 from .models import number_after
+from .orchestrator import Orchestrator
 from .proxy import QuollProxy
 from .repeater import Repeater
 from .store import Store, dump
@@ -89,12 +90,14 @@ class Engine:
         self.chains: list[dict] = []      # in-scope chain targets: chain_id, rpc_url, address, label
         self.findings = FindingsStore(self.dir / "findings.db")
         self.dispatcher = Dispatcher(self)
+        self.orchestrator = Orchestrator(self)
+        self.findings.on_write = self.orchestrator.frontier_changed
 
         self.jobs: dict[str, Job] = {}     # by panel: "explore" (Auto-browse) and "operate" (Ask AI)
         self.away_hosts = False            # while the user is away, new hosts are fine too
         self.browse: dict | None = None    # the latest auto-browse: its goal and conversation
         self.plan: list[dict] = []
-        self.logs = {"explore": deque(maxlen=500), "operate": deque(maxlen=500)}
+        self.logs = {"explore": deque(maxlen=500), "operate": deque(maxlen=500), "worker": deque(maxlen=500)}
         self.chat = Talk()             # the "Ask AI" conversation as the model sees it
 
         self.store = Store(self.dir / "session.db")
@@ -129,6 +132,7 @@ class Engine:
 
     async def stop(self):
         await self.stop_run()
+        await self.orchestrator.stop_all()
         if self._saver:
             self._saver.cancel()
         await self.save_session()      # first, in case the rest hangs
@@ -139,6 +143,7 @@ class Engine:
         self._save_spent()
         self.store.close()
         self.findings.close()
+        self.orchestrator.close()
 
     # --- saved traffic and runs --------------------------------------------
     def _open_session(self):
@@ -282,7 +287,7 @@ class Engine:
             "run": self.run_state(), "spent": self.spent,
             "approvals": self.approvals.pending(),
             "away": {"on": self.approvals.away, "hosts": self.away_hosts, "used": self.interceptor.guests},
-            "chains": self.chains,
+            "chains": self.chains, "task": self.orchestrator.public_state(),
         }
 
     # --- rules the AI layer relies on --------------------------------------
@@ -584,6 +589,8 @@ class Engine:
         job.counted, job.since = seen, now
 
     async def _log(self, mode: str, event: dict):
+        if mode not in self.logs:
+            mode = "operate"
         event["mode"] = mode
         if mode == "explore" and self.browse and event["type"] in ("final", "error", "stopped"):
             self.browse["ended"] = event.get("outcome") or event["type"]

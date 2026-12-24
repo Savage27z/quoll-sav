@@ -24,6 +24,7 @@
     <button class="nav" data-view="traffic">Traffic <span class="count" id="nFlows"></span></button>
     <button class="nav" data-view="held">Held <span class="count hot" id="nHeld"></span></button>
     <button class="nav" data-view="findings">Findings <span class="count" id="nFindings"></span></button>
+    <button class="nav" data-view="runs">Runs <span class="count" id="nRuns"></span></button>
     <button class="nav" data-view="contracts">Contracts</button>
     <button class="nav" data-view="replay">Replay</button>
     <button class="nav" data-view="ask">Ask AI</button>
@@ -107,6 +108,39 @@
             <div class="blank" id="noFindings"></div>
           </div>
           <div class="detail" id="findDetail"></div>
+        </div>
+      </section>
+
+
+      <section id="v-runs" class="view runsview" hidden>
+        <div class="split even">
+          <div class="stack pad runsleft">
+            <h2>Planner + worker task</h2>
+            <p>One planner turns the goal into intents. Workers claim intents from a shared queue and write findings and artifacts into the same store. Worker 1 can use the browser; the others are HTTP-only.</p>
+            <form id="taskForm" class="stack">
+              <label>Goal <small>(what the engine should achieve)</small><textarea id="tGoal" rows="3" required placeholder="Map the local API and look for exposed data on the items endpoint"></textarea></label>
+              <div class="line">
+                <label>Workers <small>(1–8)</small><input id="tWorkers" type="number" min="1" max="8" value="2"></label>
+                <label>Max intents<input id="tMaxIntents" type="number" min="1" max="200" value="12"></label>
+                <label>Max frontier<input id="tMaxFrontier" type="number" min="2" max="400" value="24"></label>
+              </div>
+              <div class="line">
+                <label>Max cost $ <input id="tMaxCost" type="number" min="0" step="any" placeholder="no limit"></label>
+                <label>Max tokens <input id="tMaxTokens" type="number" min="0" step="1" placeholder="no limit"></label>
+                <label>Max seconds <input id="tMaxSeconds" type="number" min="0" step="1" placeholder="no limit"></label>
+              </div>
+              <div class="line"><button class="main" id="tGo">Start task</button><span id="tNote" class="note"></span></div>
+            </form>
+            <div class="runcard" id="taskCard" hidden>
+              <div class="line"><h2 id="taskTitle">Task</h2><span class="grow"></span><button type="button" class="stop" id="taskStop">Stop</button><button type="button" class="quiet" id="taskNew">New task</button></div>
+              <p id="taskGoal" class="note"></p>
+              <p id="taskMeta" class="note"></p>
+              <div id="taskBudgets" class="budgets"></div>
+            </div>
+            <div id="workerList" class="workerlist"></div>
+            <div id="intentList"></div>
+          </div>
+          <div class="detail" id="intentDetail"></div>
         </div>
       </section>
 
