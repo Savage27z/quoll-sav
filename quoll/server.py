@@ -7,13 +7,17 @@ must be this address (which stops DNS rebinding from a web page).
 """
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
+import os
 import secrets
 from pathlib import Path
+from urllib.parse import parse_qs
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -24,6 +28,46 @@ from .guard import GuardError
 from .interceptor import MatchReplaceRule
 
 WEB = Path(__file__).parent / "web"
+UI_TOKEN_ENV = "QUOLL_UI_TOKEN"
+UI_COOKIE = "quoll_ui"
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+OPEN_PATHS = {"/login", "/logout", "/healthz"}
+
+
+def login_page(error: str = "") -> str:
+    note = f'<p class="err">{error}</p>' if error else ""
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quoll — sign in</title>
+<link rel="icon" href="/static/icon.svg">
+<style>
+  html, body {{ height: 100%; margin: 0; }}
+  body {{ background: #231A1C; color: #f4e9e6; font: 15px/1.5 system-ui, -apple-system, sans-serif;
+         display: grid; place-items: center; }}
+  form {{ width: min(340px, 86vw); background: #2f2426; border: 1px solid #4b3a3d; border-radius: 14px;
+         padding: 28px; box-shadow: 0 18px 50px rgba(0, 0, 0, .35); }}
+  h1 {{ margin: 0 0 6px; font-size: 20px; }}
+  p {{ margin: 0 0 18px; color: #c9b6b2; font-size: 14px; }}
+  input {{ box-sizing: border-box; width: 100%; padding: 10px 12px; border-radius: 9px; border: 1px solid #5d474b;
+          background: #1d1517; color: inherit; font: inherit; }}
+  button {{ margin-top: 14px; width: 100%; padding: 10px 12px; border: 0; border-radius: 9px; cursor: pointer;
+           background: #8a6256; color: #fff; font: inherit; font-weight: 600; }}
+  .err {{ color: #f49bab; }}
+</style>
+</head>
+<body>
+<form method="post" action="/login">
+  <h1>Quoll</h1>
+  <p>Enter the access token to open this panel.</p>
+  {note}
+  <input type="password" name="token" autocomplete="current-password" autofocus required aria-label="Access token">
+  <button type="submit">Sign in</button>
+</form>
+</body>
+</html>"""
 
 
 class Intercept(BaseModel):
@@ -148,16 +192,55 @@ class TaskStart(BaseModel):
 def create_app(engine: Engine, ui_host: str, ui_port: int) -> FastAPI:
     app = FastAPI(title="Quoll", docs_url=None, redoc_url=None, openapi_url=None)
     token = app.state.token = secrets.token_urlsafe(32)
+    ui_token = os.environ.get(UI_TOKEN_ENV, "").strip()
+    session_value = hashlib.sha256(("quoll-ui-session:" + ui_token).encode()).hexdigest() if ui_token else ""
     hosts = {f"{h}:{ui_port}" for h in ("127.0.0.1", "localhost", ui_host)}
+    for name in (os.environ.get("QUOLL_PUBLIC_HOST", ""), os.environ.get("RAILWAY_PUBLIC_DOMAIN", "")):
+        for part in name.split(","):
+            part = part.strip().lower()
+            if part:
+                hosts.update({part, f"{part}:80", f"{part}:443"})
+    public_bind = ui_host.strip("[]").lower() not in LOOPBACK_HOSTS
+    if public_bind and not ui_token:
+        print("WARNING: Quoll's interface is listening on a public address without "
+              f"{UI_TOKEN_ENV}. Anyone who can reach this port controls the proxy, cookies and API keys. "
+              f"Set {UI_TOKEN_ENV} to require a login.", flush=True)
     csp = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; "
-           f"img-src 'self' data:; connect-src 'self' {' '.join('ws://' + h for h in sorted(hosts))}; "
-           "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+           "img-src 'self' data:; connect-src 'self' ws: wss:; "
+           "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+
+    def host_ok(value: str) -> bool:
+        value = (value or "").strip().lower()
+        return bool(value) and (value in hosts or public_bind)
+
+    def cookie_ok(request) -> bool:
+        return bool(ui_token) and secrets.compare_digest(request.cookies.get(UI_COOKIE, ""), session_value)
+
+    def bearer_ok(request) -> bool:
+        if not ui_token:
+            return False
+        header = request.headers.get("authorization", "")
+        if not header.lower().startswith("bearer "):
+            return False
+        return secrets.compare_digest(header[7:].strip(), ui_token)
+
+    def is_https(request) -> bool:
+        proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        return request.url.scheme == "https" or proto == "https"
 
     @app.middleware("http")
     async def gate(request: Request, call_next):
-        if request.headers.get("host") not in hosts:
+        if not host_ok(request.headers.get("host", "")):
             return JSONResponse({"error": "wrong host"}, 403)
-        if request.url.path.startswith("/api/") and not secrets.compare_digest(
+        path = request.url.path
+        if ui_token:
+            if path not in OPEN_PATHS and not path.startswith("/static/"):
+                if not (cookie_ok(request) or bearer_ok(request)):
+                    if path.startswith("/api/"):
+                        return JSONResponse({"error": "authentication required"}, 401,
+                                            headers={"WWW-Authenticate": "Bearer"})
+                    return RedirectResponse("/login", status_code=303)
+        elif path.startswith("/api/") and not secrets.compare_digest(
                 request.headers.get("x-quoll-token", ""), token):
             return JSONResponse({"error": "missing token"}, 403)
         resp = await call_next(request)
@@ -172,9 +255,42 @@ def create_app(engine: Engine, ui_host: str, ui_port: int) -> FastAPI:
 
     app.mount("/static", StaticFiles(directory=WEB), name="static")
 
+    @app.get("/healthz")
+    async def healthz():
+        return {"ok": True}
+
+    @app.get("/login", response_class=HTMLResponse)
+    async def login_form(request: Request):
+        if not ui_token or cookie_ok(request) or bearer_ok(request):
+            return RedirectResponse("/", status_code=303)
+        return HTMLResponse(login_page())
+
+    @app.post("/login")
+    async def login_submit(request: Request):
+        if not ui_token:
+            return RedirectResponse("/", status_code=303)
+        raw = (await request.body()).decode("utf-8", "replace")
+        supplied = parse_qs(raw).get("token", [""])[0].strip()
+        if not secrets.compare_digest(supplied, ui_token):
+            await asyncio.sleep(0.25)
+            return HTMLResponse(login_page("That token isn't right."), status_code=401)
+        resp = RedirectResponse("/", status_code=303)
+        resp.set_cookie(UI_COOKIE, session_value, max_age=7 * 24 * 3600, path="/",
+                        httponly=True, samesite="strict", secure=is_https(request))
+        return resp
+
+    @app.post("/logout")
+    async def logout(request: Request):
+        resp = RedirectResponse("/login" if ui_token else "/", status_code=303)
+        resp.delete_cookie(UI_COOKIE, path="/", httponly=True, samesite="strict", secure=is_https(request))
+        return resp
+
     @app.get("/", response_class=HTMLResponse)
     async def index():
-        return (WEB / "index.html").read_text("utf-8").replace("__TOKEN__", token)
+        page = (WEB / "index.html").read_text("utf-8").replace("__TOKEN__", token)
+        signout = ('<form method="post" action="/logout"><button class="nav" type="submit">Sign out</button></form>'
+                   if ui_token else "")
+        return page.replace("__LOGOUT__", signout)
 
     @app.get("/ca.crt")
     async def ca():
@@ -469,8 +585,10 @@ def create_app(engine: Engine, ui_host: str, ui_port: int) -> FastAPI:
 
     @app.websocket("/ws")
     async def ws(sock: WebSocket):
-        if sock.headers.get("host") not in hosts or not secrets.compare_digest(
-                sock.query_params.get("token", ""), token):
+        allowed = host_ok(sock.headers.get("host", ""))
+        if ui_token:
+            allowed = allowed and secrets.compare_digest(sock.cookies.get(UI_COOKIE, ""), session_value)
+        if not allowed or not secrets.compare_digest(sock.query_params.get("token", ""), token):
             await sock.close(4403)
             return
         await sock.accept()

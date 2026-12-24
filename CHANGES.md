@@ -59,3 +59,27 @@ Phase 2 turns Quoll into an ARTEX-shaped planner + worker engine on top of the P
 
 ## Notes
 - No API keys are stored in the repo. Existing tests and their meaning are unchanged.
+
+# Changes in this fork (Phase 3: Railway / Docker deployment)
+
+- `Dockerfile` + `.dockerignore` + `requirements-server.txt`: Python 3.12 slim image with the headless
+  server dependencies and Chromium (`playwright install --with-deps chromium`), caches cleaned, runs
+  `python -m quoll --no-window`. No Qt/pywebview packages.
+- `quoll/__main__.py`: UI bind address/port from `QUOLL_UI_HOST` / `QUOLL_UI_PORT` (falling back to
+  Railway's `PORT`, which also implies `0.0.0.0`), default still `127.0.0.1:8001`. Data directory from
+  `QUOLL_DATA_DIR` (default `~/.quoll-proxy`). The proxy listener refuses non-loopback hosts unless
+  `QUOLL_ALLOW_PUBLIC_PROXY=1`. Loud warning when binding publicly without a UI token.
+- `quoll/server.py`: optional `QUOLL_UI_TOKEN` gate. Login page at `/login` sets an HttpOnly,
+  SameSite=Strict (Secure behind HTTPS) cookie; API accepts the cookie or `Authorization: Bearer`;
+  constant-time compares; `/api/*` returns 401 and pages redirect to `/login` when unauthenticated;
+  open paths are `/login`, `/logout`, `/healthz` and `/static/*`. Added `POST /logout`, `GET /healthz`,
+  public-host support via `QUOLL_PUBLIC_HOST`/`RAILWAY_PUBLIC_DOMAIN`, and `form-action 'self'`.
+  Unset token keeps the old local behaviour.
+- `quoll/web/app.js`, `quoll/web/index.html`: WebSocket uses `wss://` on HTTPS; optional Sign out form.
+- `quoll/browser.py`: runs headless when there is no DISPLAY, and adds `--no-sandbox` /
+  `--disable-dev-shm-usage` when running as root in a container.
+- `railway.json`, `DEPLOY.md`: Dockerfile build, start command, `/healthz` health check, volume and
+  env steps, caveats.
+- `tests/test_deploy.py`: auth redirects/401, login/wrong token, cookie flags, bearer API, static
+  assets, logout, unset-token compatibility, env binding defaults, data-dir state, subprocess boot on
+  `$PORT`, loopback-only proxy refusal.

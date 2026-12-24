@@ -113,8 +113,14 @@ class BrowserSession:
             await self.stop()
         from playwright.async_api import async_playwright
         self._pw = await async_playwright().start()
+        import os
+        import sys
+        extra_args = ["--no-sandbox", "--disable-dev-shm-usage"] if hasattr(os, "geteuid") and os.geteuid() == 0 else []
+        no_display = sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY")
+        headless = not visible or no_display
         opts = dict(
-            headless=not visible,
+            headless=headless,
+            args=extra_args,
             proxy={"server": f"http://127.0.0.1:{self.engine.browser_proxy.port}"},
             ignore_https_errors=True,   # certificates come from Quoll's own CA
             service_workers="block",    # they would hide requests from the proxy
@@ -135,7 +141,7 @@ class BrowserSession:
             self._pw = None
             raise GuardError("Couldn't start a browser. Run: python -m playwright install chromium "
                              f"({errors[0]})")
-        self.visible = visible
+        self.visible = not headless
         self._ctx.on("page", self._adopt)
         self._ctx.on("close", lambda *_: self._closed())
         self._adopt(self._ctx.pages[0] if self._ctx.pages else await self._ctx.new_page())

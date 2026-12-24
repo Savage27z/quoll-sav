@@ -1,0 +1,17 @@
+.git
+.gitignore
+.venv
+__pycache__
+*.pyc
+*.pyo
+.env
+*.key
+*.pem
+*.crt
+docs
+tests
+start.bat
+start.sh
+handoffs
+reports
+.railway

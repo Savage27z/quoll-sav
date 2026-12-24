@@ -23,12 +23,29 @@ from .server import create_app
 ICON = Path(__file__).resolve().parent / "web" / "icon.png"
 
 
+def _default_ui_host() -> str:
+    return os.environ.get("QUOLL_UI_HOST", "").strip() or ("0.0.0.0" if os.environ.get("PORT", "").strip() else "127.0.0.1")
+
+
+def _default_ui_port() -> int:
+    for name in ("QUOLL_UI_PORT", "PORT"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            try:
+                return int(value)
+            except ValueError:
+                pass
+    return 8001
+
+
 def parse_args():
     p = argparse.ArgumentParser(prog="quoll", description="Quoll Proxy")
-    p.add_argument("--host", default="127.0.0.1", help="address the proxy listens on")
-    p.add_argument("--proxy-port", type=int, default=8081)
-    p.add_argument("--ui-port", type=int, default=8001, help="port for the interface (0: any free one)")
-    p.add_argument("--data-dir", default="~/.quoll-proxy", help="certificates, settings, saved traffic and runs, browser profile")
+    p.add_argument("--host", default="127.0.0.1", help="address the proxy listens on (loopback only)")
+    p.add_argument("--proxy-port", type=int, default=int(os.environ.get("QUOLL_PROXY_PORT", "8081") or 8081))
+    p.add_argument("--ui-host", default=_default_ui_host(), help="address the interface listens on")
+    p.add_argument("--ui-port", type=int, default=_default_ui_port(), help="port for the interface (0: any free one)")
+    p.add_argument("--data-dir", default=os.environ.get("QUOLL_DATA_DIR", "").strip() or "~/.quoll-proxy",
+                   help="certificates, settings, saved traffic and runs, browser profile")
     p.add_argument("--no-window", action="store_true", help="print the address instead of opening a window")
     p.add_argument("--add-launcher", action="store_true", help="add Quoll to the app menu (Linux)")
     p.add_argument("--version", action="version", version=__version__)
@@ -56,9 +73,19 @@ class Backend(threading.Thread):
 
     async def _main(self):
         a = self.args
-        sock = socket.socket()
+        if a.host.strip("[]").lower() not in ("127.0.0.1", "localhost", "::1") and \
+                os.environ.get("QUOLL_ALLOW_PUBLIC_PROXY", "").strip().lower() not in ("1", "true", "yes"):
+            raise RuntimeError("The proxy listener must stay on loopback (127.0.0.1). "
+                               "Only set QUOLL_ALLOW_PUBLIC_PROXY=1 if you really mean to expose it.")
+        ui_host = a.ui_host.strip()
+        if ui_host.lower() not in ("127.0.0.1", "localhost", "::1") and not os.environ.get("QUOLL_UI_TOKEN", "").strip():
+            print("WARNING: the interface is bound to a public address without QUOLL_UI_TOKEN. "
+                  "Anyone who can reach it controls the proxy, cookies and API keys. Set QUOLL_UI_TOKEN.",
+                  flush=True)
+        family = socket.AF_INET6 if ":" in ui_host else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0 if os.name == "nt" else 1)
-        sock.bind(("127.0.0.1", a.ui_port))
+        sock.bind((ui_host, a.ui_port))
         port = sock.getsockname()[1]
         engine = Engine(a.host, a.proxy_port, a.data_dir)
         # The key can come from the environment instead of being typed in.
@@ -73,11 +100,13 @@ class Backend(threading.Thread):
         except OSError as exc:
             raise RuntimeError(f"Port {a.proxy_port} is in use (is Burp or another Quoll running?). "
                                "Start with --proxy-port 8082.") from exc
-        app = create_app(engine, "127.0.0.1", port)
+        app = create_app(engine, ui_host, port)
         self.server = uvicorn.Server(uvicorn.Config(
-            app, log_level="warning", timeout_graceful_shutdown=2, ws_max_size=1_000_000))
+            app, log_level="warning", timeout_graceful_shutdown=2, ws_max_size=1_000_000,
+            proxy_headers=True))
         self.server.install_signal_handlers = lambda: None
-        self.url = f"http://127.0.0.1:{port}/"
+        shown = "127.0.0.1" if ui_host in ("0.0.0.0", "::") else ui_host
+        self.url = f"http://{shown}:{port}/"
         asyncio.get_running_loop().call_later(0.4, self.ready.set)
         try:
             await self.server.serve(sockets=[sock])

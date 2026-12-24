@@ -817,7 +817,7 @@ $("taskNew").onclick = () => { selectedTaskId = null; taskDetail = null; selecte
 
 // ---------- live events ----------
 function connect() {
-  const ws = new WebSocket(`ws://${location.host}/ws?token=${TOKEN}`);
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?token=${encodeURIComponent(TOKEN)}`);
   ws.onmessage = e => {
     const {event, data} = JSON.parse(e.data);
     if (event === "flow") { flows.set(data.flow.id, data.flow); if (flows.size > 50000) flows.delete(flows.keys().next().value); touch(); }
