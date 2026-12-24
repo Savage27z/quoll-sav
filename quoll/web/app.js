@@ -47,7 +47,16 @@ function show(v) {
   if (v === "runs") loadRuns().catch(e => toast(e.message));
   for (const box of [$("logExplore"), $("logOperate")]) box.scrollTop = box.scrollHeight;   // a hidden log can't keep up
 }
-document.querySelectorAll(".nav").forEach(b => b.onclick = () => show(b.dataset.view));
+const rail = $("rail"), navToggle = $("navToggle"), railScrim = $("railScrim");
+function setNav(open) {
+  rail.classList.toggle("open", open);
+  railScrim.hidden = !open;
+  navToggle.setAttribute("aria-expanded", open ? "true" : "false");
+}
+navToggle.onclick = () => setNav(!rail.classList.contains("open"));
+railScrim.onclick = () => setNav(false);
+addEventListener("keydown", e => { if (e.key === "Escape" && rail.classList.contains("open")) setNav(false); });
+document.querySelectorAll(".nav").forEach(b => b.onclick = () => { show(b.dataset.view); setNav(false); });
 
 const inScope = host => (S?.scope || []).some(g => g.startsWith("*.") ? (host || "").toLowerCase().endsWith(g.slice(1)) : g === (host || "").toLowerCase());
 const setIf = (el, v) => { if (document.activeElement !== el) el.value = v; };
@@ -171,7 +180,7 @@ function drawRows() {
     : [h("h2", {}, "No requests yet"), h("p", {}, "Start an auto-browse, open Quoll's browser yourself, or point another browser at the proxy.")]);
 }
 ["fText", "fScope", "fStatic"].forEach(i => $(i).addEventListener("input", drawRows));
-$("clearFlows").onclick = guard(async () => { await api("flows/clear", {}); flows.clear(); selected = null; fill($("detail")); touch(); });
+$("clearFlows").onclick = guard(async () => { await api("flows/clear", {}); flows.clear(); selected = null; $("v-traffic").classList.remove("detail-open"); fill($("detail")); touch(); });
 
 const headText = l => l.map(([k, v]) => `${k}: ${v}`).join("\n");
 const heads = l => l.flatMap(([k, v]) => [h("span", {class: "hn"}, k), `: ${v}\n`]);
@@ -192,11 +201,14 @@ async function open_(id) {
   if (selected !== id) return;
   const r = f.request;
   fill($("detail"),
-    h("div", {class: "line"}, h("button", {class: "main", onclick: () => toReplay(f)}, "Replay"),
+    h("div", {class: "line wrap"},
+      h("button", {type: "button", class: "quiet back-btn", onclick: () => { selected = null; $("v-traffic").classList.remove("detail-open"); fill($("detail")); touch(); }}, "← Back"),
+      h("button", {class: "main", onclick: () => toReplay(f)}, "Replay"),
       h("button", {class: "quiet", onclick: () => { show("ask"); $("askText").value = `Look at flow ${id} and `; $("askText").focus(); }}, "Ask AI about this")),
     (f.notes || f.tags.length) ? h("div", {class: "finding"}, f.tags.length ? h("b", {}, f.tags.join(", "), "\n") : null, f.notes) : null,
     h("h3", {}, `${r.method} ${r.url}`), h("pre", {class: "mono"}, heads(r.headers), r.body.size ? ["\n", bodyText(r.body, headerOf(r, "content-type"))] : null),
     respView(f));
+  $("v-traffic").classList.add("detail-open");
   $("detail").scrollTop = 0;
 }
 
@@ -543,7 +555,9 @@ async function loadFindings() {
   if (selectedFinding && !findings.some(f => f.id === selectedFinding)) selectedFinding = null;
   drawFindings();
   if (selectedFinding) renderFinding(findings.find(f => f.id === selectedFinding));
-  else if (!findEditId && $("findDetail").querySelector(".fdetail")) fill($("findDetail"));
+  else {
+    if (!findEditId) { $("v-findings").classList.remove("detail-open"); if ($("findDetail").querySelector(".fdetail")) fill($("findDetail")); }
+  }
 }
 function drawFindings() {
   fill($("findRows"), findings.map(f => h("tr", {"aria-selected": f.id === selectedFinding,
@@ -575,6 +589,7 @@ function renderFinding(f) {
   const sel = h("select", {class: "small"}, FSTATUSES.map(s => h("option", {value: s, selected: s === f.status}, s)));
   sel.onchange = guard(async () => { await api("findings/" + f.id, {status: sel.value}, "PATCH"); await loadFindings(); });
   fill($("findDetail"), h("div", {class: "fdetail"},
+    h("button", {type: "button", class: "quiet back-btn", onclick: () => { selectedFinding = null; findEditId = null; $("v-findings").classList.remove("detail-open"); drawFindings(); fill($("findDetail")); }}, "← Back"),
     h("div", {class: "fmeta"}, sevChip(f.severity), f.target ? h("span", {}, f.target) : null, f.category ? h("span", {class: "pill"}, f.category) : null, h("span", {}, "Updated " + fmtWhen(f.updated_at))),
     h("h2", {}, f.title),
     h("div", {class: "factions"},
@@ -582,12 +597,13 @@ function renderFinding(f) {
       h("button", {class: "quiet", onclick: guard(() => downloadApi(`findings/${f.id}/export?format=json`, `finding-${f.id}.json`))}, "Export JSON"),
       h("label", {class: "inline"}, "Status", sel),
       h("button", {class: "quiet", onclick: () => openFindingForm(f)}, "Edit"),
-      h("button", {class: "quiet", onclick: guard(async () => { if (!confirm("Delete this finding?")) return; await api("findings/" + f.id, undefined, "DELETE"); selectedFinding = null; fill($("findDetail")); await loadFindings(); })}, "Delete")),
+      h("button", {class: "quiet", onclick: guard(async () => { if (!confirm("Delete this finding?")) return; await api("findings/" + f.id, undefined, "DELETE"); selectedFinding = null; $("v-findings").classList.remove("detail-open"); fill($("findDetail")); await loadFindings(); })}, "Delete")),
     f.summary ? h("div", {class: "fsection"}, h("h3", {}, "Summary"), h("div", {class: "ftext"}, f.summary)) : null,
     h("div", {class: "fsection"}, h("h3", {}, "Reproduction steps"), steps.length ? h("ol", {class: "steps"}, steps.map(x => h("li", {}, inline(x)))) : h("p", {}, "No steps recorded.")),
     h("div", {class: "fsection"}, h("h3", {}, "Impact"), h("div", {class: "ftext"}, f.impact || "Not written yet.")),
     h("div", {class: "fsection"}, h("h3", {}, "Evidence"),
       ev.length ? h("ul", {class: "evidence-list"}, ev.map(r => h("li", {}, h("span", {}, evidenceLabel(r)), h("button", {class: "quiet small", onclick: () => openEvidence(r)}, "Open")))) : h("p", {}, "No evidence attached."))));
+  $("v-findings").classList.add("detail-open");
   $("findDetail").scrollTop = 0;
 }
 let findEditId = null;
@@ -610,7 +626,7 @@ function openFindingForm(f) {
     h("label", {}, "Reproduction steps (numbered markdown)", steps),
     h("label", {}, "Impact", impact),
     h("label", {}, "Evidence references", evid),
-    h("div", {class: "line"}, h("button", {class: "main"}, f ? "Save changes" : "File finding"), h("button", {type: "button", class: "quiet", onclick: () => { findEditId = null; if (f) renderFinding(f); else fill($("findDetail")); }}, "Cancel")));
+    h("div", {class: "line"}, h("button", {class: "main"}, f ? "Save changes" : "File finding"), h("button", {type: "button", class: "quiet", onclick: () => { findEditId = null; if (f) renderFinding(f); else { $("v-findings").classList.remove("detail-open"); fill($("findDetail")); } }}, "Cancel")));
   form.onsubmit = guard(async () => {
     const body = {title: title.value.trim(), severity: sev.value, status: status.value, target: target.value.trim(), category: category.value.trim(),
       summary: summary.value.trim(), reproduction_steps: steps.value.trim(), impact: impact.value.trim(),
@@ -620,6 +636,7 @@ function openFindingForm(f) {
     findEditId = null; selectedFinding = saved.id; await loadFindings(); renderFinding(saved);
   });
   fill($("findDetail"), h("div", {class: "fdetail"}, h("h2", {}, f ? "Edit finding" : "New finding"), form));
+  $("v-findings").classList.add("detail-open");
   $("findDetail").scrollTop = 0; title.focus();
 }
 $("findNew").onclick = () => { selectedFinding = null; drawFindings(); openFindingForm(null); };
@@ -655,6 +672,7 @@ async function showArtifact(id) {
 function renderArtifact(a) {
   const linked = findings.filter(f => (f.evidence_refs || []).includes("artifact:" + a.id));
   fill($("artifactDetail"), h("div", {class: "artdetail"},
+    h("button", {type: "button", class: "quiet back-btn", onclick: () => { selectedArtifact = null; drawArtifacts(); fill($("artifactDetail")); $("v-contracts").classList.remove("detail-open"); }}, "← Back"),
     h("h3", {}, `${a.kind} #${a.id}`),
     h("p", {class: "note"}, `${a.summary || ""} · chain ${a.chain_id} · ${a.address}`),
     h("div", {class: "fsection"}, h("h3", {}, "Evidence reference"), h("p", {}, h("code", {}, `artifact:${a.id}`), " — use this in a finding's evidence_refs.")),
@@ -662,6 +680,7 @@ function renderArtifact(a) {
     h("h3", {}, "Response"), h("pre", {class: "mono"}, JSON.stringify(a.result, null, 2)),
     h("div", {class: "fsection"}, h("h3", {}, "Findings using this artifact"),
       linked.length ? h("ul", {class: "evidence-list"}, linked.map(f => h("li", {}, h("button", {type: "button", class: "quiet small", onclick: () => { show("findings"); selectedFinding = f.id; loadFindings().then(() => renderFinding(f)); }}, f.title)))) : h("p", {}, "None yet."))));
+  $("v-contracts").classList.add("detail-open");
   $("artifactDetail").scrollTop = 0;
 }
 let inspecting = false;
@@ -780,6 +799,7 @@ async function renderIntent(id) {
   const ev = i.evidence_refs || [];
   const findingsMade = evs.filter(e => e.event === "finding" && e.detail && e.detail.finding_id);
   fill($("intentDetail"), h("div", {class: "fdetail"},
+    h("button", {type: "button", class: "quiet back-btn", onclick: () => { selectedIntent = null; fill($("intentDetail")); $("v-runs").classList.remove("detail-open"); drawIntents(taskDetail); }}, "← Back"),
     h("div", {class: "fmeta"}, h("span", {class: "stat-chip st-" + i.status}, i.status),
       h("span", {}, "Intent #" + i.id), i.worker_id ? h("span", {class: "pill"}, i.worker_id) : null),
     h("h2", {}, i.title),
@@ -805,6 +825,7 @@ async function renderIntent(id) {
       h("ul", {class: "event-list"}, evs.slice(-40).map(e => h("li", {},
         h("span", {class: "kind"}, e.event), e.worker_id ? " " + e.worker_id : "", " ",
         h("span", {class: "meta"}, fmtWhen(e.created_at))))))) );
+  $("v-runs").classList.add("detail-open");
   $("intentDetail").scrollTop = 0;
 }
 $("taskForm").onsubmit = guard(async () => {
@@ -823,7 +844,7 @@ $("taskStop").onclick = guard(async () => {
   taskDetail = await api(`tasks/${encodeURIComponent(selectedTaskId)}/stop`, {});
   drawTask();
 });
-$("taskNew").onclick = () => { selectedTaskId = null; taskDetail = null; selectedIntent = null; fill($("intentDetail")); drawTask(); $("tGoal").focus(); };
+$("taskNew").onclick = () => { selectedTaskId = null; taskDetail = null; selectedIntent = null; fill($("intentDetail")); $("v-runs").classList.remove("detail-open"); drawTask(); $("tGoal").focus(); };
 
 // ---------- live events ----------
 function connect() {
