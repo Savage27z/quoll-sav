@@ -104,6 +104,7 @@ class Settings(BaseModel):
     think_less: bool | None = None
     budget: float | None = Field(None, ge=0, le=1_000_000)
     ai_delay: float | None = None
+    flows_max_mb: int | None = Field(None, ge=1, le=1_000_000)
 
 class Rule(BaseModel):
     name: str = ""
@@ -363,10 +364,15 @@ def create_app(engine: Engine, ui_host: str, ui_port: int) -> FastAPI:
             new["ai_delay"] = max(0.0, min(new["ai_delay"], 30.0))
         keep = new.get("keep_session", engine.settings["keep_session"])
         switched = keep != engine.settings["keep_session"]
+        old_cap = engine.settings.get("flows_max_mb")
         engine.settings.update(new)
+        cap_changed = new.get("flows_max_mb") != old_cap
+        engine.apply_disk_limits()
         engine.save()
         if switched:
             await engine.keep_session(keep)
+        if cap_changed and engine.store.is_open:
+            await asyncio.to_thread(engine.store.trim)
         return engine.status()
 
     @app.post("/api/provider")
@@ -455,6 +461,13 @@ def create_app(engine: Engine, ui_host: str, ui_port: int) -> FastAPI:
         if not f:
             return JSONResponse({"error": "finding not found"}, 404)
         return f
+
+    @app.get("/api/evidence/{fid}")
+    async def get_evidence(fid: int):
+        ev = engine.findings.get_evidence(fid)
+        if not ev:
+            return JSONResponse({"error": "evidence not found"}, 404)
+        return ev
 
     @app.patch("/api/findings/{fid}")
     @app.put("/api/findings/{fid}")

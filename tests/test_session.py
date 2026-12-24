@@ -130,6 +130,7 @@ async def main():
 
     # --- a big session
     big = engine(top / "big", port)
+    big.settings["flows_max_mb"] = 1000; big.apply_disk_limits(); big.save()   # this speed check is not about the 150 MB cap
     for i in range(20_000): f = flow(f"/{i}", b"x" * 5000); big.history.record(f); big.history._weigh(f)
     t = time.monotonic(); await big.save_session(); wrote = time.monotonic() - t; big.store.close()
     t = time.monotonic(); big = engine(top / "big", port); read = time.monotonic() - t; n = len(big.history.list(limit=99_999)); big.store.close()

@@ -45,6 +45,7 @@
         <label class="switch"><input type="checkbox" id="holdRes"><i></i>Hold responses</label>
       </div>
     </header>
+    <div id="diskBanner" class="disk-banner" role="alert" hidden></div>
 
     <main>
       <section id="v-browse" class="view browse">
@@ -196,6 +197,9 @@
           <h2>When you close Quoll</h2>
           <label class="opt"><input type="checkbox" data-set="keep_session"><span>Keep the traffic and AI runs<small>Saved in your Quoll folder, readable only by your account. They can hold cookies and passwords from the sites you test. Turning this off deletes what was saved.</small></span></label>
           <p id="saveProblem" class="bad" role="status" hidden></p>
+          <h2>Disk</h2>
+          <p id="diskLine" class="note"></p>
+          <label class="inline">Traffic store cap <input type="number" id="flowsCap" min="1" max="100000" step="1"> MB <small>(oldest flows are pruned past it; notes, tags and finding evidence are kept)</small></label>
           <h2>Match and replace</h2>
           <form id="ruleForm" class="stack"><div class="line"><select id="ruPart"><option value="request-header">Request header</option><option value="request-body">Request body</option><option value="response-header">Response header</option><option value="response-body">Response body</option></select><input id="ruHost" placeholder="Host (blank for all)"></div>
             <div class="line"><input id="ruPat" class="mono" placeholder="Find (regex)" required><input id="ruRep" class="mono" placeholder="Replace with"><button class="main">Add rule</button></div></form>

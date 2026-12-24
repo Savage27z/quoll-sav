@@ -83,3 +83,30 @@ Phase 2 turns Quoll into an ARTEX-shaped planner + worker engine on top of the P
 - `tests/test_deploy.py`: auth redirects/401, login/wrong token, cookie flags, bearer API, static
   assets, logout, unset-token compatibility, env binding defaults, data-dir state, subprocess boot on
   `$PORT`, loopback-only proxy refusal.
+
+# Changes in this fork (Phase 4: fits a 500 MB volume)
+
+- `quoll/store.py`: configurable traffic cap (default 150 MB, `QUOLL_FLOWS_MAX_MB` / Setup
+  `flows_max_mb`). On write and once on startup over the cap, the oldest flows are dropped and
+  `PRAGMA incremental_vacuum` + WAL checkpoint return the space to the filesystem. `PRAGMA page_size`
+  4096 and `auto_vacuum=INCREMENTAL` are set when the file is opened. Noted/tagged flows are never
+  dropped; flows cited by findings are archived first. Prunes are logged (stdout + `pruned_log` in
+  `/api/status`). Low disk pressure calls the relief callback (caches first), then halves the store,
+  then raises an error naming free MB, store size and cap.
+- `quoll/findings.py`: new `evidence` table keeps a compact excerpt of pruned flows (method, URL,
+  status, request/response headers, first 8 KB of each body); `archive_flow` repoints
+  `flow:<id>` references to `evidence:<id>`; orphan excerpts are cleaned when findings change.
+- `quoll/engine.py`: browser user-data-dir defaults to `${TMPDIR:-/tmp}/quoll-browser` unless
+  `QUOLL_BROWSER_DIR` is set; `QUOLL_FLOWS_MAX_MB` and `QUOLL_MIN_FREE_MB` (default 40 MB) env
+  defaults; `_trim_caches` clears browser caches / legacy `data/browser` / stale files first;
+  `status()["disk"]` reports flows MB / cap, browser MB, findings+intents MB, free MB, pressure
+  message and last prune.
+- `quoll/browser.py`: creates the profile directory before launch, so a wiped ephemeral dir works.
+- `quoll/server.py`: `flows_max_mb` in `/api/settings` (trims immediately), `GET /api/evidence/{id}`.
+- `quoll/ai/tools.py`: `evidence:<id>` accepted as evidence for findings.
+- `quoll/web/*`: Setup disk line + cap field, top disk-pressure banner, archived-evidence labels and
+  excerpt popover.
+- `tests/test_disk.py` (new): 2 MB cap stays under cap while findings keep their archived evidence,
+  noted/tagged flows survive, file actually shrinks, startup trim, pressure cache-first relief and
+  banner numbers, env defaults, browser profile off the volume and recreation after a wipe.
+- `DEPLOY.md`: "Running on a 500 MB Railway volume" section.

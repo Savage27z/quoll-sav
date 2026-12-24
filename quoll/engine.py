@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import shutil
 import sqlite3
+import tempfile
 import time
 import traceback
 from collections import deque
@@ -37,7 +40,45 @@ DEFAULTS = {
     "keep_session": True,    # save traffic and AI runs on disk
     "think_less": False,     # ask the model for less reasoning per step
     "budget": 0,             # dollars after which a run pauses; 0 is no limit
+    "flows_max_mb": 150,     # traffic store cap in MB; oldest flows are pruned past it
 }
+
+MB = 1024 * 1024
+STARTUP_LOG = logging.getLogger("quoll.engine")
+
+
+def _env_mb(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(float(raw))
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def _dir_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def _db_bytes(path: Path) -> int:
+    total = 0
+    for end in ("", "-wal"):
+        try:
+            total += os.path.getsize(str(path) + end)
+        except OSError:
+            pass
+    return total
 
 
 class Hub:
@@ -78,7 +119,12 @@ class Engine:
         self.interceptor = Interceptor()
         self.certs = CertStore(self.dir / "certs")
         self.proxy = QuollProxy(self.history, self.interceptor, self.certs, listen_host, proxy_port)
-        self.browser = BrowserSession(self, self.dir / "browser")
+        # The Chromium profile is a cache, not evidence: keep it off the data volume by default.
+        browser_env = os.environ.get("QUOLL_BROWSER_DIR", "").strip()
+        self.browser_ephemeral = not browser_env
+        self.browser_dir = (Path(browser_env).expanduser() if browser_env
+                            else Path(tempfile.gettempdir()) / "quoll-browser")
+        self.browser = BrowserSession(self, self.browser_dir)
         self.browser_proxy = QuollProxy(
             self.history, self.interceptor, self.certs, "127.0.0.1", 0, source="browser",
             nav_guard=self._may_navigate)
@@ -101,7 +147,11 @@ class Engine:
         self.chat = Talk()             # the "Ask AI" conversation as the model sees it
 
         self.store = Store(self.dir / "session.db")
+        self.store.protected_ids = self.findings.referenced_flow_ids
+        self.store.preserve = self._archive_flow
+        self.store.relief = self._trim_caches
         self.save_problem = ""         # why traffic and runs aren't being saved, for the UI
+        self.disk_pressure_msg = ""    # set when free space ran low and Quoll trimmed caches
         self._run_changed = False
         self._saver: asyncio.Task | None = None
         self._saving = asyncio.Lock()
@@ -110,6 +160,10 @@ class Engine:
         self.history.add_listener(self.emit)
         self.interceptor.add_listener(self.emit)
         self._load()
+        env_cap = _env_mb("QUOLL_FLOWS_MAX_MB")
+        if env_cap:
+            self.settings["flows_max_mb"] = env_cap
+        self.apply_disk_limits()
         self.spent = {"since": time.time(), "tokens": 0, "cost": 0.0, "unpriced": 0}     # by the AI, all time
         self._spent_changed = False
         try:
@@ -145,11 +199,108 @@ class Engine:
         self.findings.close()
         self.orchestrator.close()
 
+    # --- disk budget --------------------------------------------------------
+    def apply_disk_limits(self):
+        try:
+            mb = int(self.settings.get("flows_max_mb") or DEFAULTS["flows_max_mb"])
+        except (TypeError, ValueError):
+            mb = DEFAULTS["flows_max_mb"]
+        mb = max(1, min(mb, 1_000_000))
+        self.settings["flows_max_mb"] = mb
+        self.store.max_bytes = mb * MB
+        min_free = _env_mb("QUOLL_MIN_FREE_MB")
+        self.store.min_free = min_free * MB if min_free else None
+
+    def _archive_flow(self, info: dict):
+        """A finding cites this flow and the store needs room: keep an excerpt and repoint it."""
+        self.findings.archive_flow(**info)
+
+    def _trim_caches(self, free: int = 0, need: int = 0):
+        """Low disk: clear caches and old files before flows are pruned."""
+        freed = 0
+
+        def rm(path: Path):
+            nonlocal freed
+            try:
+                size = path.stat().st_size if path.is_file() else _dir_bytes(path)
+                if path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    path.unlink(missing_ok=True)
+                freed += size
+            except OSError:
+                pass
+
+        if not self.browser.running and self.browser_dir.exists():
+            if self.browser_ephemeral:
+                for child in list(self.browser_dir.iterdir()):
+                    rm(child)
+            else:
+                for sub in ("Default/Cache", "Default/Code Cache", "Default/GPUCache",
+                            "GrShaderCache", "ShaderCache", "Default/Service Worker/CacheStorage"):
+                    p = self.browser_dir / sub
+                    if p.exists():
+                        rm(p)
+        legacy = self.dir / "browser"      # older versions kept Chromium's profile on the volume
+        try:
+            legacy_same = legacy.exists() and legacy.resolve() == self.browser_dir.resolve()
+        except OSError:
+            legacy_same = False
+        if not legacy_same and legacy.exists():
+            rm(legacy)
+        for pattern in ("*.damaged*", "*.tmp", "*.log"):
+            for p in list(self.dir.glob(pattern)):
+                rm(p)
+        self.disk_pressure_msg = (f"Free disk space was low ({free / MB:.1f} MB free). Quoll trimmed "
+                                  f"{freed / MB:.1f} MB of browser profile and old files to keep saving.")
+        print(f"[quoll] {self.disk_pressure_msg}", flush=True)
+
+    def disk_state(self) -> dict:
+        cap_mb = int(self.settings.get("flows_max_mb") or DEFAULTS["flows_max_mb"])
+        flows_bytes = self.store.size_bytes() if self.store.is_open else _db_bytes(self.dir / "session.db")
+        browser_bytes = _dir_bytes(self.browser_dir)
+        legacy = self.dir / "browser"
+        try:
+            if legacy.exists() and legacy.resolve() != self.browser_dir.resolve():
+                browser_bytes += _dir_bytes(legacy)
+        except OSError:
+            pass
+        fi_bytes = _db_bytes(self.dir / "findings.db") + _db_bytes(self.dir / "intents.db")
+        try:
+            free_bytes = shutil.disk_usage(self.dir).free
+        except OSError:
+            free_bytes = 0
+        pressure = bool(free_bytes < self.store.min_free or flows_bytes > cap_mb * MB
+                        or "disk" in self.save_problem.lower())
+        message = ""
+        if pressure:
+            message = (f"Disk almost full: {free_bytes / MB:.1f} MB free. Traffic store is "
+                       f"{flows_bytes / MB:.1f} MB of its {cap_mb} MB cap, browser profile "
+                       f"{browser_bytes / MB:.1f} MB. Quoll trims caches and old flows to keep going.")
+            if self.disk_pressure_msg:
+                message += " " + self.disk_pressure_msg
+        last = self.store.pruned_log[-1] if self.store.pruned_log else None
+        return {
+            "flows_mb": round(flows_bytes / MB, 1),
+            "cap_mb": cap_mb,
+            "browser_mb": round(browser_bytes / MB, 1),
+            "findings_intents_mb": round(fi_bytes / MB, 1),
+            "free_mb": round(free_bytes / MB, 1),
+            "min_free_mb": round(self.store.min_free / MB, 1),
+            "pressure": pressure,
+            "message": message,
+            "browser_dir": str(self.browser_dir),
+            "browser_ephemeral": self.browser_ephemeral,
+            "pruned_flows": self.store.pruned_flows,
+            "last_prune": last,
+        }
+
     # --- saved traffic and runs --------------------------------------------
     def _open_session(self):
         try:
             try:
                 self.store.open()
+                self.store.trim()      # trim once on startup if the file is over its cap
                 flows, state = self.store.read()
             except sqlite3.OperationalError:
                 raise
@@ -214,15 +365,26 @@ class Engine:
                     "browse": {k: v for k, v in b.items() if k != "messages"}, "talk": [b["messages"], b["messages"].asks],
                     "active": "explore" in self.jobs, "plan": self.plan, "log": list(self.logs["explore"])})
                 state["chat"] = json.dumps({"talk": [self.chat, self.chat.asks], "log": list(self.logs["operate"])})
+            pruned_before = self.store.pruned_flows
             try:
                 await asyncio.to_thread(self.store.write, wiped, list(gone), [dump(f) for f in flows], state)
                 problem = ""
             except (sqlite3.Error, OSError) as exc:
                 self.history.put_back(*changes)
                 self._run_changed |= run
-                problem = f"Traffic and runs aren't being saved right now: {exc}. Quoll keeps trying."
-        if problem != self.save_problem and (problem or self.save_problem.startswith("Traffic")):
+                if "disk" in str(exc).lower() or isinstance(exc, OSError):
+                    state_disk = self.disk_state()
+                    problem = (f"Disk almost full: {exc}. Free {state_disk['free_mb']} MB, traffic "
+                               f"{state_disk['flows_mb']} MB of {state_disk['cap_mb']} MB, browser "
+                               f"{state_disk['browser_mb']} MB. Quoll keeps trying.")
+                else:
+                    problem = f"Traffic and runs aren't being saved right now: {exc}. Quoll keeps trying."
+        if problem != self.save_problem and (problem or self.save_problem.startswith(("Traffic", "Disk"))):
             self.save_problem = problem
+            if not problem:
+                self.disk_pressure_msg = ""
+            await self.emit("status", self.status())
+        elif self.store.pruned_flows != pruned_before:
             await self.emit("status", self.status())
 
     async def keep_session(self, on: bool):
@@ -288,6 +450,7 @@ class Engine:
             "approvals": self.approvals.pending(),
             "away": {"on": self.approvals.away, "hosts": self.away_hosts, "used": self.interceptor.guests},
             "chains": self.chains, "task": self.orchestrator.public_state(),
+            "disk": self.disk_state(),
         }
 
     # --- rules the AI layer relies on --------------------------------------
@@ -419,7 +582,16 @@ class Engine:
                 f = self.history.get(fid)
                 if f and f.request:
                     return f"Flow #{fid} — {f.request.method} {f.request.url} ({f.response.status_code if f.response else f.state})"
+                ev = self.findings.get_evidence(fid)
+                if ev:
+                    return f"Flow #{fid} (archived) — {ev['method']} {ev['url']} ({ev['status']})"
                 return f"Flow #{fid} (no longer in captured traffic)"
+            if s.startswith("evidence:"):
+                fid = int(s.split(":", 1)[1])
+                ev = self.findings.get_evidence(fid)
+                if ev:
+                    return f"Flow #{fid} (archived) — {ev['method']} {ev['url']} ({ev['status']})"
+                return f"Flow #{fid} (archived evidence missing)"
             if s.startswith(("artifact:", "chain:")):
                 aid = int(s.split(":", 1)[1])
                 a = self.findings.get_artifact(aid)

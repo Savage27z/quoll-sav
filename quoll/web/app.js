@@ -65,6 +65,13 @@ function applyStatus(s) {
   $("spent").textContent = !x.tokens ? "Nothing yet." : `${x.cost || !x.unpriced ? `About ${money(x.cost)}, for ${short(x.tokens - x.unpriced)} tokens` : ""}${x.unpriced ? `${x.cost ? ", plus " : ""}${short(x.unpriced)} tokens at a price Quoll doesn't know` : ""}. Counted since ${day}. Your provider's own bill is what counts.`;
   if (s.save_problem && s.save_problem !== $("saveProblem").textContent) toast(s.save_problem);
   $("saveProblem").textContent = s.save_problem; $("saveProblem").hidden = !s.save_problem;
+  if (s.disk) {
+    const d = s.disk;
+    $("diskLine").textContent = `Traffic store ${d.flows_mb} MB of ${d.cap_mb} MB cap · browser profile ${d.browser_mb} MB · findings + intents ${d.findings_intents_mb} MB · ${d.free_mb} MB free`;
+    setIf($("flowsCap"), d.cap_mb);
+    $("diskBanner").textContent = d.pressure ? (d.message || s.save_problem || "Disk is almost full") : "";
+    $("diskBanner").hidden = !d.pressure;
+  }
   fill($("scopeList"), s.scope.map(g => h("li", {}, g, h("button", {class: "x", "aria-label": `Remove ${g}`,
     onclick: guard(async () => applyStatus(await api("scope", {globs: S.scope.filter(x => x !== g)})))}, "×"))));
   fill($("rules"), s.rules.map(r => h("li", {}, h("span", {class: "grow"}, r.part.replace("-", " "), ": ",
@@ -504,6 +511,7 @@ $("pList").onclick = () => tryProvider("Loading…", async () => { await savePro
 document.querySelectorAll("[data-set]").forEach(c => c.onchange = guard(async () => applyStatus(await api("settings", {[c.dataset.set]: c.checked}))));
 $("delay").onchange = guard(async e => applyStatus(await api("settings", {ai_delay: +e.target.value})));
 $("budget").onchange = guard(async e => applyStatus(await api("settings", {budget: +e.target.value || 0})));
+$("flowsCap").onchange = guard(async e => applyStatus(await api("settings", {flows_max_mb: Math.max(1, Math.round(+e.target.value || 150))})));
 $("scopeForm").onsubmit = guard(async () => { applyStatus(await api("scope", {globs: [...S.scope, $("scopeIn").value]})); $("scopeIn").value = ""; });
 $("ruleForm").onsubmit = guard(async () => { applyStatus(await api("rules", {part: $("ruPart").value, pattern: $("ruPat").value, replacement: $("ruRep").value, host_glob: $("ruHost").value.trim() || "*"})); $("ruPat").value = $("ruRep").value = ""; });
 
@@ -548,6 +556,7 @@ function drawFindings() {
 }
 function evidenceLabel(ref) {
   if (ref.startsWith("flow:")) return "Captured flow #" + ref.slice(5);
+  if (ref.startsWith("evidence:")) return "Archived flow #" + ref.slice(9);
   if (ref.startsWith("artifact:") || ref.startsWith("chain:")) {
     const id = ref.split(":")[1], a = artifacts.find(x => x.id === Number(id));
     return a ? `Chain artifact #${a.id} — ${a.kind} ${a.summary}` : `Chain artifact #${id}`;
@@ -557,6 +566,7 @@ function evidenceLabel(ref) {
 }
 function openEvidence(ref) {
   if (ref.startsWith("flow:")) { show("traffic"); open_(Number(ref.slice(5))); }
+  else if (ref.startsWith("evidence:")) { api("evidence/" + ref.slice(9)).then(e => toast(`${e.method} ${e.url} → ${e.status} · ${(e.response_body || "").slice(0, 240)}`)).catch(e => toast(e.message)); }
   else if (ref.startsWith("artifact:") || ref.startsWith("chain:")) { show("contracts"); loadContracts().then(() => showArtifact(Number(ref.split(":")[1]))).catch(e => toast(e.message)); }
 }
 function renderFinding(f) {

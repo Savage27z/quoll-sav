@@ -87,9 +87,29 @@ restart.** Mount a volume and point `QUOLL_DATA_DIR` at it.
   device, run Quoll locally or deliberately forward the proxy (not recommended on a public host).
 - **HTTPS is fine for the UI.** Railway terminates TLS on its public domain; the panel redirects to
   `/login` and the WebSocket upgrades to `wss://` automatically.
-- **Certs and the browser profile persist on the volume.** After a redeploy the same `quoll-ca.crt`
-  and Chromium profile are reused, so installed certificates and logged-in browser sessions survive.
-  Download the CA from Setup → *Download certificate* when you need it.
+- **Certs persist on the volume; the browser profile does not.** `quoll-ca.crt` is reused after a
+  redeploy, so installed certificates survive. Chromium's user-data-dir defaults to an ephemeral
+  `${TMPDIR:-/tmp}/quoll-browser` (override with `QUOLL_BROWSER_DIR`), so it never eats the volume
+  and is wiped on restart; log in to your target again in the browser after a restart. Download the
+  CA from Setup → *Download certificate* when you need it.
+
+## Running on a 500 MB Railway volume
+
+Quoll is sized to live comfortably inside a 500 MB volume:
+
+- `QUOLL_FLOWS_MAX_MB` (default **150 MB**, also editable in Setup → Disk) caps the traffic store.
+  Past the cap the oldest flows are pruned and SQLite's `incremental_vacuum` hands the disk space
+  back. Flows with a note or tag are never dropped.
+- A finding's evidence outlives its flow: before a cited flow is pruned, Quoll stores a compact
+  excerpt (method, URL, status, headers, first 8 KB of body) in the findings database and repoints
+  the reference to `evidence:<id>`. The Setup disk line shows traffic MB / cap, browser profile MB,
+  findings + intents MB and free MB.
+- Chromium's profile lives under `/tmp` (off the volume) and is recreated when missing.
+- When free space runs low (`QUOLL_MIN_FREE_MB`, default 40 MB), Quoll first trims the browser
+  profile and stale files, then prunes old flows, and raises a banner if the disk is still full.
+- Recommended Variables for a 500 MB volume: `QUOLL_DATA_DIR=/data`, `QUOLL_FLOWS_MAX_MB=150`,
+  `QUOLL_UI_TOKEN=<long random>`, `MUKEN_API_KEY=<key>`. Check `/api/status` → `disk` for the live
+  sizes; if you browse very heavy sites, lower `QUOLL_FLOWS_MAX_MB` to 80–100 MB.
 - **Ephemeral disk wipes without a volume.** Attach the volume before pointing Quoll at real work, or
   findings/traffic/keys will disappear on the next deploy.
 - **Rotating the token** invalidates existing login cookies immediately; change `QUOLL_UI_TOKEN` in

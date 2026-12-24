@@ -405,6 +405,14 @@ class Dispatcher:
                 if not flow or not flow.request or not self.e.interceptor.ai_allowed(flow.request.host):
                     raise GuardError(f"evidence flow {fid} doesn't exist in the captured traffic. Use a real flow id.")
                 out.append(f"flow:{fid}")
+            elif s.startswith("evidence:"):
+                try:
+                    eid = int(s.split(":", 1)[1])
+                except ValueError as exc:
+                    raise GuardError(f"bad evidence reference: {s}") from exc
+                if not self.e.findings.get_evidence(eid):
+                    raise GuardError(f"evidence flow {eid} was never archived.")
+                out.append(f"evidence:{eid}")
             elif s.startswith(("artifact:", "chain:")):
                 try:
                     aid = int(s.split(":", 1)[1])

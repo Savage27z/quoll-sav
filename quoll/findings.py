@@ -39,6 +39,18 @@ CREATE TABLE IF NOT EXISTS artifacts (
     result TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS evidence (
+    flow_id INTEGER PRIMARY KEY,
+    method TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    request_headers TEXT NOT NULL DEFAULT '[]',
+    response_headers TEXT NOT NULL DEFAULT '[]',
+    request_body TEXT NOT NULL DEFAULT '',
+    response_body TEXT NOT NULL DEFAULT '',
+    truncated INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -188,14 +200,114 @@ class FindingsStore:
             clean["evidence_refs"] = json.dumps(clean["evidence_refs"])
         cols = ", ".join(f"{k} = ?" for k in clean)
         self._run(f"UPDATE findings SET {cols} WHERE id = ?", (*clean.values(), int(fid)))
+        if "evidence_refs" in clean:
+            self._drop_orphan_evidence()
         self._touched()
         return self.get(int(fid))
 
     def delete(self, fid: int) -> bool:
         cur = self._run("DELETE FROM findings WHERE id = ?", (int(fid),))
         if cur.rowcount > 0:
+            self._drop_orphan_evidence()
             self._touched()
         return cur.rowcount > 0
+
+    # --- compact flow evidence, so pruning traffic keeps what findings cite ---
+    def referenced_flow_ids(self) -> set[int]:
+        ids: set[int] = set()
+        with self._lock:
+            rows = self._db.execute("SELECT evidence_refs FROM findings").fetchall()
+        for row in rows:
+            try:
+                refs = json.loads(row["evidence_refs"] or "[]")
+            except ValueError:
+                continue
+            for ref in refs:
+                s = str(ref)
+                if s.startswith("flow:"):
+                    try:
+                        ids.add(int(s.split(":", 1)[1]))
+                    except ValueError:
+                        pass
+        return ids
+
+    def archive_flow(self, flow_id: int, method: str = "", url: str = "", status: str = "",
+                     request_headers=None, response_headers=None, request_body: str = "",
+                     response_body: str = "", truncated: bool = False) -> dict:
+        """Keep a compact excerpt of a flow and repoint findings from flow:<id> to evidence:<id>."""
+        now = _now()
+        old, new = f"flow:{int(flow_id)}", f"evidence:{int(flow_id)}"
+        with self._lock:
+            self._db.execute(
+                "INSERT OR REPLACE INTO evidence (flow_id, method, url, status, request_headers, "
+                "response_headers, request_body, response_body, truncated, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (int(flow_id), str(method or ""), str(url or ""), str(status or ""),
+                 json.dumps(request_headers or [], ensure_ascii=False),
+                 json.dumps(response_headers or [], ensure_ascii=False),
+                 str(request_body or ""), str(response_body or ""), 1 if truncated else 0, now))
+            rows = self._db.execute("SELECT id, evidence_refs FROM findings").fetchall()
+            for row in rows:
+                try:
+                    refs = json.loads(row["evidence_refs"] or "[]")
+                except ValueError:
+                    continue
+                if old in refs:
+                    refs = [new if str(x) == old else x for x in refs]
+                    self._db.execute("UPDATE findings SET evidence_refs = ?, updated_at = ? WHERE id = ?",
+                                     (json.dumps(refs), now, row["id"]))
+            self._db.commit()
+        self._touched()
+        return self.get_evidence(int(flow_id))
+
+    def get_evidence(self, flow_id: int) -> dict | None:
+        with self._lock:
+            row = self._db.execute("SELECT * FROM evidence WHERE flow_id = ?", (int(flow_id),)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        for k in ("request_headers", "response_headers"):
+            try:
+                d[k] = json.loads(d.get(k) or "[]")
+            except ValueError:
+                d[k] = []
+        d["truncated"] = bool(d.get("truncated"))
+        return d
+
+    def list_evidence(self, limit: int = 200) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute("SELECT flow_id FROM evidence ORDER BY created_at DESC LIMIT ?",
+                                    (int(limit),)).fetchall()
+        return [e for e in (self.get_evidence(r["flow_id"]) for r in rows) if e]
+
+    def evidence_size_bytes(self) -> int:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT COALESCE(SUM(length(request_body) + length(response_body) + "
+                "length(request_headers) + length(response_headers)), 0) FROM evidence").fetchone()
+        return int(row[0] or 0)
+
+    def _drop_orphan_evidence(self):
+        used: set[int] = set()
+        with self._lock:
+            rows = self._db.execute("SELECT evidence_refs FROM findings").fetchall()
+            for row in rows:
+                try:
+                    refs = json.loads(row["evidence_refs"] or "[]")
+                except ValueError:
+                    continue
+                for ref in refs:
+                    s = str(ref)
+                    if s.startswith("evidence:"):
+                        try:
+                            used.add(int(s.split(":", 1)[1]))
+                        except ValueError:
+                            pass
+            have = [r["flow_id"] for r in self._db.execute("SELECT flow_id FROM evidence").fetchall()]
+            for fid in have:
+                if fid not in used:
+                    self._db.execute("DELETE FROM evidence WHERE flow_id = ?", (fid,))
+            self._db.commit()
 
     # --- artifacts ---------------------------------------------------------
     def add_artifact(self, kind: str, chain_id: str = "", address: str = "", params: dict | None = None,

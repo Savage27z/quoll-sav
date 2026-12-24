@@ -112,6 +112,7 @@ class BrowserSession:
                 return
             await self.stop()
         from playwright.async_api import async_playwright
+        self.profile_dir.mkdir(parents=True, exist_ok=True)     # ephemeral dirs can vanish between runs
         self._pw = await async_playwright().start()
         import os
         import sys
