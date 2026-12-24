@@ -37,7 +37,7 @@ Phase 2 turns Quoll into an ARTEX-shaped planner + worker engine on top of the P
 - `reap_expired`, `renew_lease`, `record_spend`, `finish_intent`, event log, and keyword trace search over worker steps.
 
 ## Planner loop
-- `quoll/orchestrator.py` (new): one planner per task using the configured provider (Muken by default) and OpenAI-style tool calls (`create_intent`, `list_intents`, `list_findings`, `list_artifacts`, `search_worker_traces`, `finish_planning`).
+- `quoll/engine.py`: the default provider is now Muken (`deepseek-v4-flash-abliterated`, key from `MUKEN_API_KEY` or Setup); `quoll/orchestrator.py` (new): one planner per task using the configured provider (Muken by default) and OpenAI-style tool calls (`create_intent`, `list_intents`, `list_findings`, `list_artifacts`, `search_worker_traces`, `finish_planning`).
 - Event-driven: findings and artifact writes wake the planner through a findings-store write hook; worker completions also wake it.
 - Capped: max intents per task, max frontier, max planner turns, and consecutive no-op turns (default 3) after which the planner stops instead of spinning. Every intent target is checked against host scope or chain targets at dispatch; out-of-scope intents are refused and logged.
 

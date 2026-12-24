@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .ai.agent import Agent, Talk
-from .ai.providers import ProviderConfig
+from .ai.providers import MUKEN_BASE_URL, MUKEN_DEFAULT_MODEL, ProviderConfig
 from .ai.tools import Dispatcher
 from .browser import BrowserSession
 from .certs import CertStore
@@ -85,7 +85,7 @@ class Engine:
         self._not_in_scope: dict[str, str] = {}      # hosts not to ask about again, and why
         self.repeater = Repeater(self.proxy, self.history)
         self.approvals = Approvals(self.emit)
-        self.provider = ProviderConfig()
+        self.provider = ProviderConfig(base_url=MUKEN_BASE_URL, model=MUKEN_DEFAULT_MODEL)
         self.settings = dict(DEFAULTS)
         self.chains: list[dict] = []      # in-scope chain targets: chain_id, rpc_url, address, label
         self.findings = FindingsStore(self.dir / "findings.db")
